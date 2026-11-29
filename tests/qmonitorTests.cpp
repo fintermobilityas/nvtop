@@ -131,6 +131,7 @@ static bool metrics_tests() {
   metrics.ingest(named, 7, now);
   CHECK(!metrics.read(now).hmx_valid);
   named.mutable_event(0)->mutable_qdss_event()->mutable_trace(0)->set_processor_type("QSM");
+  named.mutable_event(0)->mutable_qdss_event()->mutable_trace(0)->set_processor_id(-1);
   metrics.ingest(named, 7, now);
   CHECK(!metrics.read(now).hmx_valid);
   return true;

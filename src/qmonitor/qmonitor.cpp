@@ -34,10 +34,6 @@ void MonitorMetrics::ingest(const qproto::QMonitorServiceEvent &message, int qid
       // QAicMonitor.proto defines physical processor_id as 0..15, with -1
       // for QSM. processor_type is a display label; its suffix is not an ID.
       // Do not guess a numbering convention for producers omitting the ID.
-      const auto &name = trace.processor_type();
-      if (name.compare(0, 3, "QSM") == 0) {
-        continue;
-      }
       if (!trace.has_sysmon() || id < 0 || id >= static_cast<int>(monitor_processor_count) || !(mask_ & (1u << id)))
         continue;
       auto &processor = processors_[id];

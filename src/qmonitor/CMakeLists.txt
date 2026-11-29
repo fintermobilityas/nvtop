@@ -18,7 +18,8 @@ target_link_options(nvtop_qmonitor PRIVATE "LINKER:--version-script=${_qmonitor_
 set_property(TARGET nvtop_qmonitor APPEND PROPERTY LINK_DEPENDS "${_qmonitor_exports}")
 install(TARGETS nvtop_qmonitor LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/nvtop)
 
-# dlopen uses the executable's runpath. Keep the SDK's own runpath entirely
-# in the module so the main executable does not acquire SDK dependencies.
+# Build-tree dlopen uses the executable's build runpath; installed builds
+# use the NVTOP_QMONITOR_DIR fallback. Keep the SDK's runpath and dependencies
+# in the module.
 add_dependencies(nvtop nvtop_qmonitor)
 set_property(TARGET nvtop APPEND PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:nvtop_qmonitor>")
