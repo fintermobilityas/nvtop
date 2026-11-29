@@ -92,7 +92,7 @@ static const char helpstring[] = "Available options:\n"
 static const char versionString[] = "nvtop version " NVTOP_VERSION_STRING;
 
 // Backends that provide HVX/HMX metrics get the NPU-specific default plots.
-static const char *const npu_plot_vendor_names[] = {"QCOM-NPU"};
+static const char *const npu_plot_vendor_names[] = {"QCOM-NPU", "Qualcomm AI100"};
 
 static bool vendor_uses_npu_plots(const struct gpu_vendor *vendor) {
   if (!vendor->name)
@@ -298,6 +298,13 @@ int main(int argc, char **argv) {
   }
 
   if (show_snapshot || loop_snapshot) {
+    // Continuous snapshots may enable backend sampling. A one-shot snapshot
+    // uses direct telemetry without starting workers that may block on exit.
+    if (loop_snapshot) {
+      struct gpu_info *device;
+      list_for_each_entry(device, &monitoredGpus, list)
+        gpuinfo_set_device_monitored(device, true);
+    }
     gpuinfo_populate_static_infos(&monitoredGpus);
 
     // Always do a refresh followed by a short sleep to have valid cycle based
