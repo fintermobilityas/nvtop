@@ -388,8 +388,10 @@ reading and writing. Temperature and board power appear when the driver exposes
 hwmon sensors. Processes holding the device nodes are listed when visible
 through `/proc`; per-process accelerator utilization and DDR usage are unavailable.
 
-Optional QMonitor support adds separate HVX and HMX utilization plots. It
-requires an initialized device, a compatible Qualcomm SDK and Protobuf
+Optional QMonitor support adds separate HVX and HMX utilization plots. The
+NPU usage meter shows their rounded mean, with the larger value as busiest;
+both readings must be available. QMonitor requires an initialized device,
+a compatible Qualcomm SDK and Protobuf
 installation, and Qualcomm's QMonitor service at `127.0.0.1:62472`. Start the
 service separately and coordinate other Sysmon profiling sessions using the
 device. Hidden devices and one-shot snapshots do not start QMonitor sampling.

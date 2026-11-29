@@ -258,12 +258,29 @@ static bool monitor_bridge_tests(void) {
   CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, hvx_util_rate));
   CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, hmx_util_rate));
   CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, used_memory));
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_rate));
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_busiest_engine_rate));
+  CHECK(npu.base.dynamic_info.gpu_util_rate == 50 && npu.base.dynamic_info.gpu_util_busiest_engine_rate == 75);
+  CHECK(npu.base.gpu_util_rate_measured);
+  // Either engine can be busier; round a half percentage point upward.
+  monitor_sample.hvx_percent = 76;
+  monitor_sample.hmx_percent = 25;
+  gpuinfo_qaic_refresh_dynamic_info(&npu.base);
+  CHECK(npu.base.dynamic_info.gpu_util_rate == 51 && npu.base.dynamic_info.gpu_util_busiest_engine_rate == 76);
+  // A missing engine cannot supply a complete average or maximum.
+  monitor_sample.hmx_valid = false;
+  gpuinfo_qaic_refresh_dynamic_info(&npu.base);
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, hvx_util_rate));
   CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_rate));
+  CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_busiest_engine_rate));
+  CHECK(!npu.base.gpu_util_rate_measured);
   // Losing QMonitor preserves firmware readings and clears stale utilization.
   monitor_sample = (struct nvtop_qmonitor_sample){0};
   gpuinfo_qaic_refresh_dynamic_info(&npu.base);
   CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, hvx_util_rate));
   CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, hmx_util_rate));
+  CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_rate));
+  CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_busiest_engine_rate));
   CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, used_memory));
   // Independent QMonitor access still works when a direct query is denied.
   monitor_sample.hmx_valid = true;
@@ -271,6 +288,16 @@ static bool monitor_bridge_tests(void) {
   gpuinfo_qaic_refresh_dynamic_info(&npu.base);
   CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, hmx_util_rate));
   CHECK(npu.base.dynamic_info.hmx_util_rate == 0);
+  CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_rate));
+  CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_busiest_engine_rate));
+  CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, used_memory));
+  // Valid idle counters remain valid zeroes even without firmware access.
+  monitor_sample.hvx_valid = true;
+  gpuinfo_qaic_refresh_dynamic_info(&npu.base);
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_rate));
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, gpu_util_busiest_engine_rate));
+  CHECK(npu.base.dynamic_info.gpu_util_rate == 0 && npu.base.dynamic_info.gpu_util_busiest_engine_rate == 0);
+  CHECK(npu.base.gpu_util_rate_measured);
   CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&npu.base.dynamic_info, used_memory));
   CHECK(close(npu.fd) == 0);
   monitor_sample = (struct nvtop_qmonitor_sample){0};

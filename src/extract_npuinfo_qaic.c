@@ -395,6 +395,7 @@ static void gpuinfo_qaic_refresh_dynamic_info(struct gpu_info *info) {
   struct gpu_info_qaic *npu = container_of(info, struct gpu_info_qaic, base);
   struct gpuinfo_dynamic_info *dynamic = &info->dynamic_info;
   RESET_ALL(dynamic->valid);
+  info->gpu_util_rate_measured = false;
   dynamic->extra_clock_count = 0;
   if (npu->fd < 0)
     qaic_open_node(npu);
@@ -411,6 +412,13 @@ static void gpuinfo_qaic_refresh_dynamic_info(struct gpu_info *info) {
     SET_GPUINFO_DYNAMIC(dynamic, hvx_util_rate, sample.hvx_percent);
   if (sample.hmx_valid)
     SET_GPUINFO_DYNAMIC(dynamic, hmx_util_rate, sample.hmx_percent);
+  if (sample.hvx_valid && sample.hmx_valid) {
+    // Summarize the two engine classes without hiding the busier one.
+    SET_GPUINFO_DYNAMIC(dynamic, gpu_util_rate, (sample.hvx_percent + sample.hmx_percent + 1) / 2);
+    SET_GPUINFO_DYNAMIC(dynamic, gpu_util_busiest_engine_rate,
+                        sample.hvx_percent > sample.hmx_percent ? sample.hvx_percent : sample.hmx_percent);
+    info->gpu_util_rate_measured = true;
+  }
 #endif
   nvtop_pcie_link link;
   if (npu->pci_device && nvtop_device_current_pcie_link(npu->pci_device, &link) >= 0) {
