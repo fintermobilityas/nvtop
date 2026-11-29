@@ -104,8 +104,8 @@ static void status_fixture(void) {
   memcpy(response, &header, sizeof(header));
   put_le32(8, 14);
   response[16] = 12;
-  put_le32(176, 32768);
-  put_le32(180, 24576);
+  put_le32(176, 32768 * 1024);
+  put_le32(180, 24576 * 1024);
   response[190] = 16;
   response[191] = 2;
   put_le32(216, 1000000000);
@@ -161,16 +161,26 @@ static bool status_tests(void) {
   put_le32(180, 0);
   CHECK(qaic_decode_status(response, sizeof(response), &dynamic));
   CHECK(dynamic.mem_util_rate == 100);
-  put_le32(180, 32768);
+  put_le32(180, 32768 * 1024);
   CHECK(qaic_decode_status(response, sizeof(response), &dynamic));
   CHECK(dynamic.used_memory == 0 && dynamic.mem_util_rate == 0);
 
   memset(&dynamic, 0, sizeof(dynamic));
-  put_le32(180, 32769);
+  put_le32(180, 32768 * 1024 + 1);
   CHECK(qaic_decode_status(response, sizeof(response), &dynamic));
   CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&dynamic, used_memory));
   CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&dynamic, total_memory));
   CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&dynamic, gpu_clock_speed));
+
+  /* DDR fields from an initialized card, compared against qaic-util's
+   * 15663104 KB total and 15401547 KB free. */
+  status_fixture();
+  put_le32(176, 15663104);
+  put_le32(180, 15401547);
+  CHECK(qaic_decode_status(response, sizeof(response), &dynamic));
+  CHECK(dynamic.total_memory == 16039018496ULL);
+  CHECK(dynamic.free_memory == 15771184128ULL);
+  CHECK(dynamic.used_memory == 267834368ULL);
 
   status_fixture();
   CHECK(!qaic_decode_status(response, 511, &dynamic));

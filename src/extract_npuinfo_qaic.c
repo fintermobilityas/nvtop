@@ -123,8 +123,10 @@ static bool qaic_decode_status(const unsigned char *data, size_t size, struct gp
       qaic_le32(data + 12) != 0 || data[16] != QAIC_STATUS_FORMAT)
     return false;
 
-  uint64_t total = (uint64_t)qaic_le32(data + QAIC_RESOURCE_OFFSET) << 20;
-  uint64_t free = (uint64_t)qaic_le32(data + QAIC_RESOURCE_OFFSET + 4) << 20;
+  /* Firmware reports DDR in KiB, matching qaic-util's KB values. The
+   * published format-12 header's MB comments do not match live replies. */
+  uint64_t total = (uint64_t)qaic_le32(data + QAIC_RESOURCE_OFFSET) << 10;
+  uint64_t free = (uint64_t)qaic_le32(data + QAIC_RESOURCE_OFFSET + 4) << 10;
   if (total && free <= total) {
     SET_GPUINFO_DYNAMIC(dynamic, total_memory, total);
     SET_GPUINFO_DYNAMIC(dynamic, free_memory, free);
