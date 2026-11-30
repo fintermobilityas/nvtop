@@ -453,8 +453,11 @@ the same names.
 | Power | rail labelled `GPU` of the `ina3221` hwmon device | root |
 | Processes and their memory | nvmap client list in debugfs | root |
 
-With two encoders or decoders, the rate is their average and the busiest one is
-shown behind it. The fan is the one of the module, which cools the whole SoC.
+The `load` files only cover the last few milliseconds, so NVTOP reads them 16
+times over 75 ms at each refresh and shows the mean: a sample of the load, not
+a measure over the whole refresh interval. With two encoders or decoders, the
+rate is their average and the busiest one is shown behind it. The fan is the
+one of the module, which cools the whole SoC.
 
 The GPU shares the RAM of the system. Linux for Tegra only accounts the memory
 allocated through nvmap in debugfs, so a user who is not root sees the

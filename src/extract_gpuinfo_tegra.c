@@ -27,6 +27,7 @@
 // 5.10. The files used, relative to the GPU platform device found through
 // /sys/bus/platform/drivers/gk20a:
 //   load                      busy time of the GPU, 0 to 1000 (per mille)
+//                             over a short time, see tegra_sample_loads()
 //   devfreq/<dev>/cur_freq    GPU clock in Hz
 //   devfreq/<dev>/max_freq    highest GPU clock the devfreq policy allows, in Hz
 // and from the rest of the system:
@@ -34,6 +35,7 @@
 //   the hwmon devices pwmfan and pwm_tach    PWM duty and speed of the fan
 //   the hwmon device ina3221, rail GPU       voltage in mV, current in mA (root)
 //   load of the NVENC and NVDEC devices      busy time, 0 to 1000 (per mille)
+//                                            over a short time
 //   /proc/meminfo                            the RAM, which the GPU shares
 //   /sys/kernel/debug/nvmap/iovmm/clients    nvmap memory per process (root)
 //
@@ -55,6 +57,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TEGRA_GPU_THERMAL_ZONE "GPU-therm"
@@ -68,6 +71,7 @@
 #define TEGRA_MAX_VIDEO_ENGINES 4
 #define TEGRA_PATH_MAX 512
 #define TEGRA_LOAD_MAX 1000
+#define TEGRA_LOAD_READS 16
 #define TEGRA_PWM_MAX 255
 
 // Where the files are read. Only the tests point these elsewhere.
@@ -76,6 +80,8 @@ static const char *tegra_platform_devices_dir = "/sys/bus/platform/devices";
 static const char *tegra_thermal_class_dir = "/sys/class/thermal";
 static const char *tegra_hwmon_class_dir = "/sys/class/hwmon";
 static const char *tegra_nvmap_clients_file = "/sys/kernel/debug/nvmap/iovmm/clients";
+// Time between two reads of the load files during a refresh, in nanoseconds.
+static long tegra_load_read_interval_ns = 5000000;
 
 // The instances of one kind of video engine. Xavier has two encoders (nvenc,
 // nvenc1) and two decoders (nvdec, nvdec1).
@@ -423,29 +429,94 @@ void gpuinfo_tegra_populate_static_info(struct gpu_info *_gpu_info) {
   }
 }
 
-// Utilization of one kind of video engine. The activity monitor of each engine
-// reports its busy time in per mille, like the GPU; a value above 1000, which
-// its arithmetic does not exclude, counts as fully busy. As a stream runs on
-// one instance, the rate is the average of the instances, in percent, and
-// busiest is the rate of the busiest one. False when no instance can be read.
-static bool tegra_read_video_engines(const struct tegra_video_engines *engines, unsigned *average, unsigned *busiest) {
-  unsigned long long value, sum = 0;
-  unsigned read_count = 0;
-  *busiest = 0;
+// Mean of the reads of one load file, in per mille.
+struct tegra_load_mean {
+  unsigned long long sum;
+  unsigned count;
+};
+
+static void tegra_load_add(struct tegra_load_mean *mean, unsigned long long per_mille) {
+  mean->sum += per_mille;
+  mean->count++;
+}
+
+// False when the file could not be read once.
+static bool tegra_load_per_mille(const struct tegra_load_mean *mean, unsigned *per_mille) {
+  if (!mean->count)
+    return false;
+  *per_mille = (unsigned)((mean->sum + mean->count / 2) / mean->count);
+  return true;
+}
+
+struct tegra_load_sample {
+  struct tegra_load_mean gpu;
+  struct tegra_load_mean encoders[TEGRA_MAX_VIDEO_ENGINES], decoders[TEGRA_MAX_VIDEO_ENGINES];
+};
+
+static void tegra_read_engines_load(const struct tegra_video_engines *engines, struct tegra_load_mean *means) {
+  unsigned long long value;
   for (unsigned i = 0; i < engines->count; ++i) {
-    if (!tegra_read_ull(engines->path[i], "load", &value))
+    // The arithmetic of the activity monitor does not exclude a value above
+    // 1000, which counts as fully busy.
+    if (tegra_read_ull(engines->path[i], "load", &value))
+      tegra_load_add(&means[i], value > TEGRA_LOAD_MAX ? TEGRA_LOAD_MAX : value);
+  }
+}
+
+// The load files do not cover the time between two refreshes, but a short
+// time before each read:
+//   - a video engine has a hardware activity monitor that the driver sets to
+//     a sample period of 80 microseconds and an averaging coefficient of 4
+//     (host1x_actmon_t194.c), and its load file is one read of the averaged
+//     count of that monitor. With the usual meaning of the coefficient, a
+//     running average over 2^4 periods, that is about a millisecond;
+//   - for the GPU, each read asks the PMU firmware for a sample. The driver
+//     sets the firmware to a sample period of 16.7 ms and a moving average of
+//     17 samples (pmu_perfmon.c), and the firmware decides which of them it
+//     answers with. On a GPU running inference, reads 30 ms apart went from 0
+//     to 900 per mille and back, which a moving average of 17 samples would
+//     not do.
+// One read per refresh therefore reports an engine that decodes a stream as
+// idle most of the time, and now and then as busy. Nothing a user who is not
+// root can read covers a longer time, so the files are read TEGRA_LOAD_READS
+// times at tegra_load_read_interval_ns from each other, which makes a refresh
+// last 75 ms longer, and the mean of the reads is reported. This is a sample
+// of the time since the previous refresh, not a measure of all of it.
+static void tegra_sample_loads(const struct gpu_info_tegra *gpu_info, struct tegra_load_sample *sample) {
+  memset(sample, 0, sizeof(*sample));
+  for (unsigned read = 0; read < TEGRA_LOAD_READS; ++read) {
+    if (read && tegra_load_read_interval_ns > 0) {
+      struct timespec interval = {.tv_sec = 0, .tv_nsec = tegra_load_read_interval_ns};
+      nanosleep(&interval, NULL);
+    }
+    unsigned long long value;
+    // A value above the 1000 per mille of the GPU is not a load.
+    if (tegra_read_ull(gpu_info->device_path, "load", &value) && value <= TEGRA_LOAD_MAX)
+      tegra_load_add(&sample->gpu, value);
+    tegra_read_engines_load(&gpu_info->encoders, sample->encoders);
+    tegra_read_engines_load(&gpu_info->decoders, sample->decoders);
+  }
+}
+
+// Utilization of one kind of video engine, in percent. As a stream runs on one
+// instance, the rate is the average of the instances, and busiest is the
+// instance with the highest mean, not the highest read. False when no instance
+// could be read.
+static bool tegra_video_engines_rate(const struct tegra_load_mean *means, unsigned count, unsigned *average,
+                                     unsigned *busiest) {
+  unsigned per_mille, sum = 0, highest = 0, read_count = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    if (!tegra_load_per_mille(&means[i], &per_mille))
       continue;
-    if (value > TEGRA_LOAD_MAX)
-      value = TEGRA_LOAD_MAX;
-    unsigned rate = (unsigned)((value + 5) / 10);
-    if (rate > *busiest)
-      *busiest = rate;
-    sum += value;
+    if (per_mille > highest)
+      highest = per_mille;
+    sum += per_mille;
     read_count++;
   }
   if (!read_count)
     return false;
-  *average = (unsigned)((sum + 5 * read_count) / (10 * read_count));
+  *average = (sum + 5 * read_count) / (10 * read_count);
+  *busiest = (highest + 5) / 10;
   return true;
 }
 
@@ -456,11 +527,15 @@ void gpuinfo_tegra_refresh_dynamic_info(struct gpu_info *_gpu_info) {
 
   RESET_ALL(dynamic_info->valid);
 
-  // Busy time of the whole GPU as nvgpu measures it, in per mille. It is the
-  // only utilization there is, so the processes have nothing to add to it.
+  struct tegra_load_sample loads;
+  tegra_sample_loads(gpu_info, &loads);
+
+  // Busy time of the whole GPU as nvgpu measures it. It is the only utilization
+  // there is, so the processes have nothing to add to it.
+  unsigned per_mille;
   gpu_info->base.gpu_util_rate_measured = false;
-  if (tegra_read_ull(gpu_info->device_path, "load", &value) && value <= TEGRA_LOAD_MAX) {
-    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate, (unsigned)((value + 5) / 10));
+  if (tegra_load_per_mille(&loads.gpu, &per_mille)) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate, (per_mille + 5) / 10);
     gpu_info->base.gpu_util_rate_measured = true;
   }
 
@@ -497,12 +572,12 @@ void gpuinfo_tegra_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   }
 
   unsigned average, busiest;
-  if (tegra_read_video_engines(&gpu_info->encoders, &average, &busiest)) {
+  if (tegra_video_engines_rate(loads.encoders, gpu_info->encoders.count, &average, &busiest)) {
     SET_GPUINFO_DYNAMIC(dynamic_info, encoder_rate, average);
     if (gpu_info->encoders.count > 1)
       SET_GPUINFO_DYNAMIC(dynamic_info, encoder_busiest_engine_rate, busiest);
   }
-  if (tegra_read_video_engines(&gpu_info->decoders, &average, &busiest)) {
+  if (tegra_video_engines_rate(loads.decoders, gpu_info->decoders.count, &average, &busiest)) {
     SET_GPUINFO_DYNAMIC(dynamic_info, decoder_rate, average);
     if (gpu_info->decoders.count > 1)
       SET_GPUINFO_DYNAMIC(dynamic_info, decoder_busiest_engine_rate, busiest);

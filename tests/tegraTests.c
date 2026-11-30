@@ -126,6 +126,40 @@ static bool nvmap_client_line(void) {
   return true;
 }
 
+/* The load files only cover a short time, so that a refresh reports the mean of several reads. */
+static bool load_mean(void) {
+  struct tegra_load_mean mean = {0};
+  unsigned per_mille = 0;
+  /* A file that could not be read has no mean. */
+  CHECK(!tegra_load_per_mille(&mean, &per_mille));
+
+  /* A decoder working on one camera stream: idle at most reads, busy at a few. */
+  const unsigned decoder_reads[TEGRA_LOAD_READS] = {0, 0, 0, 230, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0};
+  for (unsigned i = 0; i < TEGRA_LOAD_READS; ++i)
+    tegra_load_add(&mean, decoder_reads[i]);
+  CHECK(tegra_load_per_mille(&mean, &per_mille) && per_mille == 15); /* 234 / 16 = 14.6 */
+
+  /* Two decoders: the rate is the average of their means, and the busiest one is the one with the higher mean, not
+   * the one with the highest read. */
+  struct tegra_load_mean decoders[2] = {mean, {0}};
+  const unsigned other_reads[TEGRA_LOAD_READS] = {40, 60, 40, 60, 40, 60, 40, 60, 40, 60, 40, 60, 40, 60, 40, 60};
+  for (unsigned i = 0; i < TEGRA_LOAD_READS; ++i)
+    tegra_load_add(&decoders[1], other_reads[i]);
+  unsigned average = 0, busiest = 0;
+  CHECK(tegra_video_engines_rate(decoders, 2, &average, &busiest));
+  CHECK(average == 3); /* (15 + 50) / 2 = 32.5 per mille */
+  CHECK(busiest == 5);
+
+  /* An instance that could not be read is left out of the average. */
+  struct tegra_load_mean one_read[2] = {{0}, decoders[1]};
+  CHECK(tegra_video_engines_rate(one_read, 2, &average, &busiest));
+  CHECK(average == 5 && busiest == 5);
+  struct tegra_load_mean none_read[2] = {{0}, {0}};
+  CHECK(!tegra_video_engines_rate(none_read, 2, &average, &busiest));
+  CHECK(!tegra_video_engines_rate(decoders, 0, &average, &busiest));
+  return true;
+}
+
 static int remove_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
   (void)st;
   (void)flag;
@@ -246,6 +280,8 @@ static bool make_xavier(char *root) {
   tegra_thermal_class_dir = thermal_class_dir;
   tegra_hwmon_class_dir = hwmon_class_dir;
   tegra_nvmap_clients_file = nvmap_clients_file;
+  /* The files of the copy do not change between two reads: there is nothing to wait for. */
+  tegra_load_read_interval_ns = 0;
   return true;
 }
 
@@ -450,6 +486,7 @@ int main(int argc, char **argv) {
       {"nvmap_clients", nvmap_clients},
       {"nvmap_other_format", nvmap_other_format},
       {"nvmap_client_line", nvmap_client_line},
+      {"load_mean", load_mean},
       {"device_root", device_root},
       {"device_user", device_user},
       {"device_unreadable", device_unreadable},

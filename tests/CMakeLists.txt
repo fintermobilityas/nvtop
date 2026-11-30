@@ -242,7 +242,7 @@ if(BUILD_TESTING AND TEGRA_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TARGET tegraTests PROPERTY C_STANDARD 11)
   target_link_libraries(tegraTests PRIVATE m ${CMAKE_DL_LIBS})
   add_sanitizers(tegraTests)
-  foreach (test_case nvmap_clients nvmap_other_format nvmap_client_line device_root device_user
+  foreach (test_case nvmap_clients nvmap_other_format nvmap_client_line load_mean device_root device_user
                     device_unreadable device_other)
     add_test(NAME Tegra.${test_case} COMMAND tegraTests ${test_case})
   endforeach()
