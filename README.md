@@ -438,14 +438,33 @@ temperature, and utilization.
 
 ### NVIDIA Tegra
 
-The integrated GPU of NVIDIA Jetson modules is read from the sysfs files of the
-`nvgpu` driver of Linux for Tegra; NVML is not needed. It has been tested on a
-Jetson AGX Xavier with L4T R35 (kernel 5.10). It provides utilization,
-frequency, temperature with its throttling and shutdown thresholds, and the fan
-of the module. The GPU shares the RAM of the system, which is the memory shown.
-Run as root, NVTOP also lists the memory each process holds through nvmap. Tegra
-reports no utilization per process, no utilization of the video engines, and
-the power is not read.
+The integrated GPU of NVIDIA Jetson modules is supported through the sysfs
+files of the `nvgpu` driver of Linux for Tegra; NVML is not needed. It has been
+tested on a Jetson AGX Xavier with L4T R35 (kernel 5.10). Other modules are
+listed by the chip name of their GPU and show what their kernel exposes under
+the same names.
+
+| Information | Source | Requires |
+| --- | --- | --- |
+| GPU utilization, clock | `load` and devfreq of the GPU device | |
+| Encode and decode utilization | `load` of the NVENC and NVDEC devices | |
+| Temperature, slowdown and shutdown thresholds | thermal zone `GPU-therm` | |
+| Fan speed | `pwmfan` and `pwm_tach` hwmon devices | |
+| Power | rail labelled `GPU` of the `ina3221` hwmon device | root |
+| Processes and their memory | nvmap client list in debugfs | root |
+
+With two encoders or decoders, the rate is their average and the busiest one is
+shown behind it. The fan is the one of the module, which cools the whole SoC.
+
+The GPU shares the RAM of the system. Linux for Tegra only accounts the memory
+allocated through nvmap in debugfs, so a user who is not root sees the
+[system RAM](#reading-the-display) and no process. Run as root, NVTOP lists the
+nvmap memory of each process and derives the GPU memory from it. This covers
+the users of the video and camera engines too, as nvmap does not tell them
+apart from the users of the GPU.
+
+Tegra reports no utilization per process. The load of the video image
+compositor (VIC) is not shown.
 
 ### MetaX
 
@@ -520,7 +539,7 @@ marked *runtime* are loaded when NVTOP starts, so they are not needed to build:
 | T-Head PPU | HGML (runtime) | `PPU_SUPPORT` |
 | Intel Gaudi | HLML (runtime) | `GAUDI_SUPPORT` |
 | Intel NPU, AMD NPU | none | `INTEL_NPU_SUPPORT`, `AMD_NPU_SUPPORT` |
-| NVIDIA Tegra | none | `TEGRA_SUPPORT` (on by default on arm) |
+| NVIDIA Tegra | none | `TEGRA_SUPPORT` |
 
 Support for each vendor is enabled by default where available and can be turned
 off with `-D<OPTION>=OFF`. Then build:

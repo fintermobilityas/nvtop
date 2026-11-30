@@ -32,21 +32,24 @@
 // and from the rest of the system:
 //   the thermal zone of type GPU-therm       temperature and trip points, m°C
 //   the hwmon devices pwmfan and pwm_tach    PWM duty and speed of the fan
+//   the hwmon device ina3221, rail GPU       voltage in mV, current in mA (root)
+//   load of the NVENC and NVDEC devices      busy time, 0 to 1000 (per mille)
 //   /proc/meminfo                            the RAM, which the GPU shares
 //   /sys/kernel/debug/nvmap/iovmm/clients    nvmap memory per process (root)
 //
 // What is not reported, because Tegra does not expose it:
 //   - the GPU utilization of each process;
-//   - a utilization of the video engines (NVENC, NVDEC, VIC): they only have a
-//     clock frequency, which is not a utilization;
-//   - the power: the INA3221 monitor has a GPU rail on Xavier, but the rail
-//     names and values could not be checked when this was written.
+//   - the memory of the GPU for a user who is not root: nvmap only accounts it
+//     in debugfs;
+//   - the load of the video image compositor (VIC), which is neither an encoder
+//     nor a decoder, and of the JPEG engine, which has no load file.
 
 #include "nvtop/common.h"
 #include "nvtop/extract_gpuinfo_common.h"
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -54,16 +57,32 @@
 #include <string.h>
 #include <unistd.h>
 
-#define TEGRA_GK20A_DRIVER_DIR "/sys/bus/platform/drivers/gk20a"
-#define TEGRA_THERMAL_CLASS_DIR "/sys/class/thermal"
-#define TEGRA_HWMON_CLASS_DIR "/sys/class/hwmon"
-#define TEGRA_NVMAP_CLIENTS "/sys/kernel/debug/nvmap/iovmm/clients"
 #define TEGRA_GPU_THERMAL_ZONE "GPU-therm"
 #define TEGRA_FAN_PWM_HWMON "pwmfan"
 #define TEGRA_FAN_TACH_HWMON "pwm_tach"
+#define TEGRA_POWER_HWMON "ina3221"
+#define TEGRA_POWER_RAIL "GPU"
+#define TEGRA_POWER_CHANNELS 3 // An INA3221 measures three rails
+#define TEGRA_ENCODER_COMPATIBLE "-nvenc"
+#define TEGRA_DECODER_COMPATIBLE "-nvdec"
+#define TEGRA_MAX_VIDEO_ENGINES 4
 #define TEGRA_PATH_MAX 512
 #define TEGRA_LOAD_MAX 1000
 #define TEGRA_PWM_MAX 255
+
+// Where the files are read. Only the tests point these elsewhere.
+static const char *tegra_gk20a_driver_dir = "/sys/bus/platform/drivers/gk20a";
+static const char *tegra_platform_devices_dir = "/sys/bus/platform/devices";
+static const char *tegra_thermal_class_dir = "/sys/class/thermal";
+static const char *tegra_hwmon_class_dir = "/sys/class/hwmon";
+static const char *tegra_nvmap_clients_file = "/sys/kernel/debug/nvmap/iovmm/clients";
+
+// The instances of one kind of video engine. Xavier has two encoders (nvenc,
+// nvenc1) and two decoders (nvdec, nvdec1).
+struct tegra_video_engines {
+  char path[TEGRA_MAX_VIDEO_ENGINES][TEGRA_PATH_MAX]; // /sys/bus/platform/devices/<address>.<engine>
+  unsigned count;
+};
 
 struct gpu_info_tegra {
   struct gpu_info base;
@@ -72,7 +91,10 @@ struct gpu_info_tegra {
   char thermal_path[TEGRA_PATH_MAX]; // /sys/class/thermal/thermal_zoneN, empty when absent
   char fan_pwm_path[TEGRA_PATH_MAX]; // /sys/class/hwmon/hwmonN of the PWM fan, empty when absent
   char fan_rpm_path[TEGRA_PATH_MAX]; // /sys/class/hwmon/hwmonN of the fan tachometer, empty when absent
-  char chip[32];                     // GPU chip name of nvgpu, e.g. gv11b
+  char power_path[TEGRA_PATH_MAX];   // /sys/class/hwmon/hwmonN of the power monitor, empty when absent
+  unsigned power_channel;            // Channel of the GPU rail on the power monitor, from 1
+  struct tegra_video_engines encoders, decoders;
+  char chip[32]; // GPU chip name of nvgpu, e.g. gv11b
 };
 
 static bool gpuinfo_tegra_init(void);
@@ -122,18 +144,6 @@ __attribute__((format(printf, 3, 4))) static bool tegra_path(char *path, size_t 
   return true;
 }
 
-static bool tegra_read_ull(const char *directory, const char *file, unsigned long long *value) {
-  char path[TEGRA_PATH_MAX];
-  if (!directory[0] || !tegra_path(path, sizeof(path), "%s/%s", directory, file))
-    return false;
-  FILE *fp = fopen(path, "r");
-  if (!fp)
-    return false;
-  bool ok = fscanf(fp, "%llu", value) == 1;
-  fclose(fp);
-  return ok;
-}
-
 // First line of a file, without its end of line.
 static bool tegra_read_line(const char *directory, const char *file, char *line, size_t size) {
   char path[TEGRA_PATH_MAX];
@@ -147,6 +157,17 @@ static bool tegra_read_line(const char *directory, const char *file, char *line,
   if (ok)
     line[strcspn(line, "\n")] = '\0';
   return ok;
+}
+
+// An unsigned number alone on the first line of a file. A negative number, which
+// a temperature can be, is refused rather than read as a large one.
+static bool tegra_read_ull(const char *directory, const char *file, unsigned long long *value) {
+  char line[32], *endptr;
+  if (!tegra_read_line(directory, file, line, sizeof(line)) || !isdigit((unsigned char)line[0]))
+    return false;
+  errno = 0;
+  *value = strtoull(line, &endptr, 10);
+  return !errno && *endptr == '\0';
 }
 
 // Finds the entry of a class directory (thermal zone, hwmon device) whose
@@ -176,32 +197,40 @@ static bool tegra_find_class_entry(const char *class_dir, const char *entry_pref
 // file of nvgpu. The other entries (bind, module, uevent...) do not.
 static bool tegra_is_gpu_device(const char *name, char *device_path, size_t size) {
   char load_path[TEGRA_PATH_MAX];
-  return name[0] != '.' && tegra_path(device_path, size, "%s/%s", TEGRA_GK20A_DRIVER_DIR, name) &&
+  return name[0] != '.' && tegra_path(device_path, size, "%s/%s", tegra_gk20a_driver_dir, name) &&
          tegra_path(load_path, sizeof(load_path), "%s/load", device_path) && access(load_path, R_OK) == 0;
 }
 
-// The chip name is the device tree compatible of the GPU without its vendor,
-// e.g. OF_COMPATIBLE_0=nvidia,gv11b in the uevent file of the device.
-static void tegra_read_chip(struct gpu_info_tegra *gpu_info) {
+// First device tree compatible of a platform device, from its uevent file,
+// e.g. OF_COMPATIBLE_0=nvidia,gv11b.
+static bool tegra_read_compatible(const char *device_path, char *compatible, size_t size) {
   static const char compatible_key[] = "OF_COMPATIBLE_0=";
   char path[TEGRA_PATH_MAX], line[128];
-  gpu_info->chip[0] = '\0';
-  if (!tegra_path(path, sizeof(path), "%s/uevent", gpu_info->device_path))
-    return;
+  if (!tegra_path(path, sizeof(path), "%s/uevent", device_path))
+    return false;
   FILE *fp = fopen(path, "r");
   if (!fp)
-    return;
-  while (fgets(line, sizeof(line), fp)) {
+    return false;
+  bool found = false;
+  while (!found && fgets(line, sizeof(line), fp)) {
     if (strncmp(line, compatible_key, sizeof(compatible_key) - 1))
       continue;
     line[strcspn(line, "\n")] = '\0';
-    const char *compatible = line + sizeof(compatible_key) - 1;
-    const char *comma = strchr(compatible, ',');
-    snprintf(gpu_info->chip, sizeof(gpu_info->chip), "%.*s", (int)sizeof(gpu_info->chip) - 1,
-             comma ? comma + 1 : compatible);
-    break;
+    snprintf(compatible, size, "%.*s", (int)size - 1, line + sizeof(compatible_key) - 1);
+    found = true;
   }
   fclose(fp);
+  return found;
+}
+
+// The chip name is the compatible of the GPU without its vendor.
+static void tegra_read_chip(struct gpu_info_tegra *gpu_info) {
+  char compatible[sizeof(gpu_info->chip)];
+  gpu_info->chip[0] = '\0';
+  if (!tegra_read_compatible(gpu_info->device_path, compatible, sizeof(compatible)))
+    return;
+  const char *comma = strchr(compatible, ',');
+  snprintf(gpu_info->chip, sizeof(gpu_info->chip), "%s", comma ? comma + 1 : compatible);
 }
 
 // nvgpu registers one devfreq device, named like the GPU device, under it.
@@ -226,7 +255,69 @@ static void tegra_find_devfreq(struct gpu_info_tegra *gpu_info) {
   closedir(dir);
 }
 
-bool gpuinfo_tegra_init(void) { return access(TEGRA_GK20A_DRIVER_DIR, F_OK) == 0; }
+// The rail of the GPU on the INA3221 power monitor, found by its label, which
+// comes from the device tree. The driver of Linux for Tegra only lets root
+// read the monitor: for another user no rail is found and no power is shown.
+static void tegra_find_power_rail(struct gpu_info_tegra *gpu_info) {
+  gpu_info->power_path[0] = '\0';
+  gpu_info->power_channel = 0;
+  DIR *dir = opendir(tegra_hwmon_class_dir);
+  if (!dir)
+    return;
+  struct dirent *entry;
+  while (!gpu_info->power_channel && (entry = readdir(dir))) {
+    char path[TEGRA_PATH_MAX], content[64];
+    if (strncmp(entry->d_name, "hwmon", strlen("hwmon")) ||
+        !tegra_path(path, sizeof(path), "%s/%s", tegra_hwmon_class_dir, entry->d_name) ||
+        !tegra_read_line(path, "name", content, sizeof(content)) || strcmp(content, TEGRA_POWER_HWMON))
+      continue;
+    for (unsigned channel = 1; channel <= TEGRA_POWER_CHANNELS && !gpu_info->power_channel; ++channel) {
+      char file[32];
+      snprintf(file, sizeof(file), "in%u_label", channel);
+      if (!tegra_read_line(path, file, content, sizeof(content)) || strcmp(content, TEGRA_POWER_RAIL))
+        continue;
+      if (tegra_path(gpu_info->power_path, sizeof(gpu_info->power_path), "%s", path))
+        gpu_info->power_channel = channel;
+    }
+  }
+  closedir(dir);
+}
+
+static bool tegra_has_suffix(const char *string, const char *suffix) {
+  size_t length = strlen(string), suffix_length = strlen(suffix);
+  return length >= suffix_length && !strcmp(string + length - suffix_length, suffix);
+}
+
+// The video engines are platform devices of their own, beside the GPU. The
+// ones with a load file are told apart by their compatible, e.g.
+// nvidia,tegra194-nvenc for both 154c0000.nvenc and 15a80000.nvenc1.
+static void tegra_find_video_engines(struct gpu_info_tegra *gpu_info) {
+  gpu_info->encoders.count = 0;
+  gpu_info->decoders.count = 0;
+  DIR *dir = opendir(tegra_platform_devices_dir);
+  if (!dir)
+    return;
+  struct dirent *entry;
+  while ((entry = readdir(dir))) {
+    char path[TEGRA_PATH_MAX], load_path[TEGRA_PATH_MAX], compatible[64];
+    if (entry->d_name[0] == '.' ||
+        !tegra_path(path, sizeof(path), "%s/%s", tegra_platform_devices_dir, entry->d_name) ||
+        !tegra_path(load_path, sizeof(load_path), "%s/load", path) || access(load_path, R_OK) ||
+        !tegra_read_compatible(path, compatible, sizeof(compatible)))
+      continue;
+    struct tegra_video_engines *engines = NULL;
+    if (tegra_has_suffix(compatible, TEGRA_ENCODER_COMPATIBLE))
+      engines = &gpu_info->encoders;
+    else if (tegra_has_suffix(compatible, TEGRA_DECODER_COMPATIBLE))
+      engines = &gpu_info->decoders;
+    if (engines && engines->count < TEGRA_MAX_VIDEO_ENGINES &&
+        tegra_path(engines->path[engines->count], TEGRA_PATH_MAX, "%s", path))
+      engines->count++;
+  }
+  closedir(dir);
+}
+
+bool gpuinfo_tegra_init(void) { return access(tegra_gk20a_driver_dir, F_OK) == 0; }
 
 void gpuinfo_tegra_shutdown(void) {
   free(gpu_infos);
@@ -238,7 +329,10 @@ const char *gpuinfo_tegra_last_error_string(void) { return "Err"; }
 
 bool gpuinfo_tegra_get_device_handles(struct list_head *devices, unsigned *count) {
   *count = 0;
-  DIR *dir = opendir(TEGRA_GK20A_DRIVER_DIR);
+  // Enumerating twice would leak the devices of the first time.
+  if (gpu_infos)
+    return false;
+  DIR *dir = opendir(tegra_gk20a_driver_dir);
   if (!dir)
     return false;
 
@@ -270,12 +364,14 @@ bool gpuinfo_tegra_get_device_handles(struct list_head *devices, unsigned *count
     tegra_read_chip(gpu_info);
     tegra_find_devfreq(gpu_info);
     // The SoC has one GPU temperature sensor and the module one fan.
-    tegra_find_class_entry(TEGRA_THERMAL_CLASS_DIR, "thermal_zone", "type", TEGRA_GPU_THERMAL_ZONE,
+    tegra_find_class_entry(tegra_thermal_class_dir, "thermal_zone", "type", TEGRA_GPU_THERMAL_ZONE,
                            gpu_info->thermal_path, sizeof(gpu_info->thermal_path));
-    tegra_find_class_entry(TEGRA_HWMON_CLASS_DIR, "hwmon", "name", TEGRA_FAN_PWM_HWMON, gpu_info->fan_pwm_path,
+    tegra_find_class_entry(tegra_hwmon_class_dir, "hwmon", "name", TEGRA_FAN_PWM_HWMON, gpu_info->fan_pwm_path,
                            sizeof(gpu_info->fan_pwm_path));
-    tegra_find_class_entry(TEGRA_HWMON_CLASS_DIR, "hwmon", "name", TEGRA_FAN_TACH_HWMON, gpu_info->fan_rpm_path,
+    tegra_find_class_entry(tegra_hwmon_class_dir, "hwmon", "name", TEGRA_FAN_TACH_HWMON, gpu_info->fan_rpm_path,
                            sizeof(gpu_info->fan_rpm_path));
+    tegra_find_power_rail(gpu_info);
+    tegra_find_video_engines(gpu_info);
     list_add_tail(&gpu_info->base.list, devices);
   }
   closedir(dir);
@@ -289,7 +385,7 @@ void gpuinfo_tegra_populate_static_info(struct gpu_info *_gpu_info) {
   struct gpuinfo_static_info *static_info = &gpu_info->base.static_info;
 
   static_info->integrated_graphics = true;
-  // The video engines are separate from each other, and none reports a utilization.
+  // The encoders and the decoders are engines of their own.
   static_info->encode_decode_shared = false;
   // The GPU has no memory of its own: it allocates from the RAM of the system.
   static_info->memory_shared_with_host = true;
@@ -327,6 +423,32 @@ void gpuinfo_tegra_populate_static_info(struct gpu_info *_gpu_info) {
   }
 }
 
+// Utilization of one kind of video engine. The activity monitor of each engine
+// reports its busy time in per mille, like the GPU; a value above 1000, which
+// its arithmetic does not exclude, counts as fully busy. As a stream runs on
+// one instance, the rate is the average of the instances, in percent, and
+// busiest is the rate of the busiest one. False when no instance can be read.
+static bool tegra_read_video_engines(const struct tegra_video_engines *engines, unsigned *average, unsigned *busiest) {
+  unsigned long long value, sum = 0;
+  unsigned read_count = 0;
+  *busiest = 0;
+  for (unsigned i = 0; i < engines->count; ++i) {
+    if (!tegra_read_ull(engines->path[i], "load", &value))
+      continue;
+    if (value > TEGRA_LOAD_MAX)
+      value = TEGRA_LOAD_MAX;
+    unsigned rate = (unsigned)((value + 5) / 10);
+    if (rate > *busiest)
+      *busiest = rate;
+    sum += value;
+    read_count++;
+  }
+  if (!read_count)
+    return false;
+  *average = (unsigned)((sum + 5 * read_count) / (10 * read_count));
+  return true;
+}
+
 void gpuinfo_tegra_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   struct gpu_info_tegra *gpu_info = container_of(_gpu_info, struct gpu_info_tegra, base);
   struct gpuinfo_dynamic_info *dynamic_info = &gpu_info->base.dynamic_info;
@@ -349,8 +471,7 @@ void gpuinfo_tegra_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   if (tegra_read_ull(gpu_info->devfreq_path, "max_freq", &value))
     SET_GPUINFO_DYNAMIC(dynamic_info, gpu_clock_speed_max, (unsigned)((value + 500000) / 1000000));
 
-  // Millidegrees Celsius, rounded down. A temperature below zero does not parse
-  // and is left out.
+  // Millidegrees Celsius, rounded down. A temperature below zero is left out.
   if (tegra_read_ull(gpu_info->thermal_path, "temp", &value))
     SET_GPUINFO_DYNAMIC(dynamic_info, gpu_temp, (unsigned)(value / 1000));
 
@@ -360,6 +481,32 @@ void gpuinfo_tegra_refresh_dynamic_info(struct gpu_info *_gpu_info) {
     SET_GPUINFO_DYNAMIC(dynamic_info, fan_speed, (unsigned)((value * 100 + TEGRA_PWM_MAX / 2) / TEGRA_PWM_MAX));
   if (tegra_read_ull(gpu_info->fan_rpm_path, "rpm", &value) && value <= UINT_MAX)
     SET_GPUINFO_DYNAMIC(dynamic_info, fan_rpm, (unsigned)value);
+
+  // Power of the GPU rail: its bus voltage in mV times its current in mA, which
+  // gives microwatts, rounded to milliwatts.
+  if (gpu_info->power_channel) {
+    char file[32];
+    unsigned long long millivolts, milliamperes;
+    snprintf(file, sizeof(file), "in%u_input", gpu_info->power_channel);
+    bool ok = tegra_read_ull(gpu_info->power_path, file, &millivolts);
+    snprintf(file, sizeof(file), "curr%u_input", gpu_info->power_channel);
+    ok = ok && tegra_read_ull(gpu_info->power_path, file, &milliamperes);
+    if (ok && millivolts <= UINT_MAX && milliamperes <= UINT_MAX &&
+        (millivolts * milliamperes + 500) / 1000 <= UINT_MAX)
+      SET_GPUINFO_DYNAMIC(dynamic_info, power_draw, (unsigned)((millivolts * milliamperes + 500) / 1000));
+  }
+
+  unsigned average, busiest;
+  if (tegra_read_video_engines(&gpu_info->encoders, &average, &busiest)) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, encoder_rate, average);
+    if (gpu_info->encoders.count > 1)
+      SET_GPUINFO_DYNAMIC(dynamic_info, encoder_busiest_engine_rate, busiest);
+  }
+  if (tegra_read_video_engines(&gpu_info->decoders, &average, &busiest)) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, decoder_rate, average);
+    if (gpu_info->decoders.count > 1)
+      SET_GPUINFO_DYNAMIC(dynamic_info, decoder_busiest_engine_rate, busiest);
+  }
 
   // Memory. Only the RAM of the system is filled here (MemTotal and
   // MemAvailable of /proc/meminfo), as system memory. The memory of the GPU
@@ -464,7 +611,7 @@ void gpuinfo_tegra_get_running_processes(struct gpu_info *_gpu_info) {
   _gpu_info->processes_count = 0;
   _gpu_info->processes_query_succeeded = false;
 
-  FILE *fp = fopen(TEGRA_NVMAP_CLIENTS, "r");
+  FILE *fp = fopen(tegra_nvmap_clients_file, "r");
   if (!fp)
     return;
   if (tegra_read_nvmap_clients(fp, _gpu_info))

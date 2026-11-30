@@ -168,9 +168,8 @@ else()
 endif()
 
 # NVIDIA Tegra (Jetson) support through the nvgpu driver is only available on
-# Linux on arm
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
-    (CMAKE_SYSTEM_PROCESSOR MATCHES "armv7" OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64"))
+# Linux. It only reads sysfs, so it is also built where no Tegra exists.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(TEGRA_SUPPORT_DEFAULT ON)
 else()
   set(TEGRA_SUPPORT_DEFAULT OFF)
