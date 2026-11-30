@@ -39,6 +39,9 @@
 //   load of the NVENC and NVDEC devices      busy time over a short time, 0 to
 //                                            1000 (per mille), see
 //                                            tegra_sampler_main()
+//   the clock emc of the clock debugfs       clock of the memory, in Hz (root)
+//   /sys/kernel/nvpmodel_emc_cap/emc         highest clock of the memory the
+//                                            power mode allows, in Hz
 //   /proc/meminfo                            the RAM, which the GPU shares
 //   /sys/kernel/debug/nvmap/iovmm/clients    nvmap memory per process (root)
 //
@@ -98,6 +101,9 @@ static const char *tegra_platform_devices_dir = "/sys/bus/platform/devices";
 static const char *tegra_thermal_class_dir = "/sys/class/thermal";
 static const char *tegra_hwmon_class_dir = "/sys/class/hwmon";
 static const char *tegra_nvmap_clients_file = "/sys/kernel/debug/nvmap/iovmm/clients";
+static const char *tegra_emc_clk_dir = "/sys/kernel/debug/clk/emc";
+static const char *tegra_emc_bpmp_clk_dir = "/sys/kernel/debug/bpmp/debug/clk/emc";
+static const char *tegra_emc_cap_dir = "/sys/kernel/nvpmodel_emc_cap";
 // Time between two reads of the load files of the video engines, in
 // nanoseconds. Zero keeps the sampler thread from being started.
 static long tegra_sampler_interval_ns = 20000000;
@@ -774,6 +780,13 @@ static bool tegra_hz_to_mhz(unsigned long long hz, unsigned *mhz) {
   return true;
 }
 
+// A clock in Hz, alone in a file, rounded to MHz. False for a clock that is not
+// set, like the "no limit" of the clock framework, which does not fit.
+static bool tegra_read_mhz(const char *directory, const char *file, unsigned *mhz) {
+  unsigned long long hz;
+  return tegra_read_ull(directory, file, &hz) && hz && tegra_hz_to_mhz(hz, mhz);
+}
+
 void gpuinfo_tegra_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   struct gpu_info_tegra *gpu_info = container_of(_gpu_info, struct gpu_info_tegra, base);
   struct gpuinfo_dynamic_info *dynamic_info = &gpu_info->base.dynamic_info;
@@ -800,6 +813,19 @@ void gpuinfo_tegra_refresh_dynamic_info(struct gpu_info *_gpu_info) {
     if (tegra_read_ull(devfreq_path, "max_freq", &value) && tegra_hz_to_mhz(value, &rate))
       SET_GPUINFO_DYNAMIC(dynamic_info, gpu_clock_speed_max, rate);
   }
+
+  // The GPU has no memory of its own: its memory clock is the one of the RAM,
+  // the clock emc of the external memory controller. Its rate is only in
+  // debugfs, in the directory of the clock framework of Linux or, failing
+  // that, in the one of the BPMP firmware, which has the same clock. The
+  // maximum is the limit set on the clock, if any, else the highest rate the
+  // power mode allows, which every user can read, else what the firmware
+  // gives as the highest rate.
+  if (tegra_read_mhz(tegra_emc_clk_dir, "clk_rate", &rate) || tegra_read_mhz(tegra_emc_bpmp_clk_dir, "rate", &rate))
+    SET_GPUINFO_DYNAMIC(dynamic_info, mem_clock_speed, rate);
+  if (tegra_read_mhz(tegra_emc_clk_dir, "clk_max_rate", &rate) || tegra_read_mhz(tegra_emc_cap_dir, "emc", &rate) ||
+      tegra_read_mhz(tegra_emc_bpmp_clk_dir, "max_rate", &rate))
+    SET_GPUINFO_DYNAMIC(dynamic_info, mem_clock_speed_max, rate);
 
   // Millidegrees Celsius, rounded down. A temperature below zero is left out.
   if (tegra_read_ull(gpu_info->thermal_path, "temp", &value) && value / 1000 <= UINT_MAX)

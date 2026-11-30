@@ -451,6 +451,7 @@ the same names.
 | --- | --- | --- |
 | GPU utilization | `counters` of the GPU device, or its `load` | |
 | GPU clock | devfreq of the GPU device | |
+| Memory clock | clock `emc` in the clock debugfs | readable debugfs (root) |
 | Encode and decode utilization | `load` of the NVENC and NVDEC devices | |
 | Temperature, slowdown and shutdown thresholds | thermal zone `GPU-therm` | |
 | Fan speed | `pwmfan` and `pwm_tach` hwmon devices | |
@@ -467,6 +468,7 @@ a thread and shows the mean of the reads since the previous refresh: a sample
 of the load, not a measure of it. With two encoders or decoders, the rate is
 their average and the busiest one is shown behind it.
 
+The memory clock is the one of the RAM, which the GPU shares (the EMC clock).
 The fan is the one of the module, which cools the whole SoC.
 
 The GPU shares the RAM of the system, and Linux for Tegra only accounts what is

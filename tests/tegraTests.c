@@ -249,12 +249,15 @@ static bool add_gpu(const char *root, const char *name, const char *compatible) 
 #define DEVFREQ GPU "devfreq/17000000.gv11b/"
 #define THERMAL "thermal/thermal_zone1/"
 #define POWER "hwmon/hwmon3/"
+#define EMC_CLK "debug/clk/emc/"
+#define EMC_BPMP "debug/bpmp/debug/clk/emc/"
 
 /* The files the backend reads on a Jetson AGX Xavier with L4T R35.7, as root sees them, with the values of a busy
  * system. */
 static bool make_xavier(const char *root) {
   static char gk20a_driver_dir[PATH_MAX], platform_devices_dir[PATH_MAX], thermal_class_dir[PATH_MAX],
-      hwmon_class_dir[PATH_MAX], nvmap_clients_file[PATH_MAX];
+      hwmon_class_dir[PATH_MAX], nvmap_clients_file[PATH_MAX], emc_clk_dir[PATH_MAX], emc_bpmp_clk_dir[PATH_MAX],
+      emc_cap_dir[PATH_MAX];
 
   /* The entries of the directory of the driver that are no device */
   CHECK(write_file(root, "drivers/gk20a/uevent", ""));
@@ -319,6 +322,13 @@ static bool make_xavier(const char *root) {
 
   CHECK(copy_fixture("clients", root, "nvmap/clients"));
 
+  /* The clock of the memory at 1600 MHz. No limit is set on it: the clock framework then prints the largest number. */
+  CHECK(write_file(root, EMC_CLK "clk_rate", "1600000000\n"));
+  CHECK(write_file(root, EMC_CLK "clk_max_rate", "18446744073709551615\n"));
+  CHECK(write_file(root, EMC_BPMP "rate", "1600000000\n"));
+  CHECK(write_file(root, EMC_BPMP "max_rate", "2133000000\n"));
+  CHECK(write_file(root, "nvpmodel_emc_cap/emc", "2133000000\n"));
+
   snprintf(gk20a_driver_dir, sizeof(gk20a_driver_dir), "%s/drivers/gk20a", root);
   snprintf(platform_devices_dir, sizeof(platform_devices_dir), "%s/platform", root);
   snprintf(thermal_class_dir, sizeof(thermal_class_dir), "%s/thermal", root);
@@ -329,6 +339,12 @@ static bool make_xavier(const char *root) {
   tegra_thermal_class_dir = thermal_class_dir;
   tegra_hwmon_class_dir = hwmon_class_dir;
   tegra_nvmap_clients_file = nvmap_clients_file;
+  snprintf(emc_clk_dir, sizeof(emc_clk_dir), "%s/debug/clk/emc", root);
+  snprintf(emc_bpmp_clk_dir, sizeof(emc_bpmp_clk_dir), "%s/debug/bpmp/debug/clk/emc", root);
+  snprintf(emc_cap_dir, sizeof(emc_cap_dir), "%s/nvpmodel_emc_cap", root);
+  tegra_emc_clk_dir = emc_clk_dir;
+  tegra_emc_bpmp_clk_dir = emc_bpmp_clk_dir;
+  tegra_emc_cap_dir = emc_cap_dir;
   /* No sampler thread, unless a test asks for it: the tests read the load of the video engines when they mean to. */
   tegra_sampler_interval_ns = 0;
   tegra_clock_ns = test_clock;
@@ -401,6 +417,8 @@ static bool device_root_test(const char *root) {
   /* 114.75 MHz */
   CHECK(DYNAMIC_IS(info, gpu_clock_speed, 115));
   CHECK(DYNAMIC_IS(info, gpu_clock_speed_max, 1377));
+  /* The clock of the RAM, and the highest one the power mode allows, as no limit is set on the clock */
+  CHECK(DYNAMIC_IS(info, mem_clock_speed, 1600) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
   /* The GPU zone, not the CPU one or the cooling device of the same name */
   CHECK(DYNAMIC_IS(info, gpu_temp, 57));
   /* A PWM duty of 120 out of 255 */
@@ -445,11 +463,15 @@ static bool device_user_test(const char *root) {
   CHECK(remove_file(root, POWER "in1_label") && remove_file(root, POWER "in2_label"));
   CHECK(remove_file(root, POWER "in3_label") && remove_file(root, POWER "in7_label"));
   CHECK(remove_file(root, "nvmap/clients"));
+  CHECK(remove_file(root, EMC_CLK "clk_rate") && remove_file(root, EMC_CLK "clk_max_rate"));
+  CHECK(remove_file(root, EMC_BPMP "rate") && remove_file(root, EMC_BPMP "max_rate"));
 
   struct gpu_info *info = discover();
   CHECK(info);
   gpuinfo_tegra_refresh_dynamic_info(info);
   CHECK(DYNAMIC_IS(info, gpu_util_rate, 26));
+  /* The clock of the memory is in debugfs; the highest one the power mode allows is not. */
+  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
   CHECK(DYNAMIC_IS(info, encoder_rate, 20) && DYNAMIC_IS(info, decoder_rate, 50));
   CHECK(DYNAMIC_UNSET(info, power_draw));
 
@@ -874,7 +896,38 @@ static bool device_other_test(const char *root) {
   return true;
 }
 
+/* The clock of the memory, from the clock framework of Linux, else from the BPMP firmware. */
+static bool memory_clock_test(const char *root) {
+  struct gpu_info *info = discover();
+  CHECK(info);
+  /* A limit set on the clock is its maximum. */
+  CHECK(write_file(root, EMC_CLK "clk_max_rate", "1866000000\n"));
+  CHECK(write_file(root, EMC_BPMP "rate", "204000000\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed, 1600) && DYNAMIC_IS(info, mem_clock_speed_max, 1866));
+
+  /* A kernel without the debugfs of the clock framework */
+  CHECK(remove_file(root, EMC_CLK "clk_rate") && remove_file(root, EMC_CLK "clk_max_rate"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed, 204) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
+  /* And without the power mode driver: the highest rate of the firmware */
+  CHECK(remove_file(root, "nvpmodel_emc_cap/emc"));
+  CHECK(write_file(root, EMC_BPMP "max_rate", "2132999999\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed, 204) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
+
+  /* A clock that is not set or not a number is no clock. */
+  CHECK(write_file(root, EMC_BPMP "rate", "0\n") && write_file(root, EMC_BPMP "max_rate", "-1\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_UNSET(info, mem_clock_speed_max));
+  CHECK(remove_file(root, EMC_BPMP "rate") && remove_file(root, EMC_BPMP "max_rate"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_UNSET(info, mem_clock_speed_max));
+  return true;
+}
+
 static bool device_root(void) { return on_xavier(device_root_test); }
+static bool memory_clock(void) { return on_xavier(memory_clock_test); }
 static bool device_user(void) { return on_xavier(device_user_test); }
 static bool pid_namespace(void) { return on_xavier(pid_namespace_test); }
 static bool gpu_counters(void) { return on_xavier(gpu_counters_test); }
@@ -895,6 +948,7 @@ int main(int argc, char **argv) {
       {"nvmap_client_line", nvmap_client_line},
       {"device_root", device_root},
       {"device_user", device_user},
+      {"memory_clock", memory_clock},
       {"pid_namespace", pid_namespace},
       {"gpu_counters", gpu_counters},
       {"video_engines", video_engines},
