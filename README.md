@@ -436,6 +436,17 @@ is available.
 Rockchip NPU support has been tested on Orange Pi 5 Plus. It provides frequency,
 temperature, and utilization.
 
+### NVIDIA Tegra
+
+The integrated GPU of NVIDIA Jetson modules is read from the sysfs files of the
+`nvgpu` driver of Linux for Tegra; NVML is not needed. It has been tested on a
+Jetson AGX Xavier with L4T R35 (kernel 5.10). It provides utilization,
+frequency, temperature with its throttling and shutdown thresholds, and the fan
+of the module. The GPU shares the RAM of the system, which is the memory shown.
+Run as root, NVTOP also lists the memory each process holds through nvmap. Tegra
+reports no utilization per process, no utilization of the video engines, and
+the power is not read.
+
 ### MetaX
 
 MetaX GPUs require the MXSML library supplied with the driver, tested on MXC500.
@@ -509,6 +520,7 @@ marked *runtime* are loaded when NVTOP starts, so they are not needed to build:
 | T-Head PPU | HGML (runtime) | `PPU_SUPPORT` |
 | Intel Gaudi | HLML (runtime) | `GAUDI_SUPPORT` |
 | Intel NPU, AMD NPU | none | `INTEL_NPU_SUPPORT`, `AMD_NPU_SUPPORT` |
+| NVIDIA Tegra | none | `TEGRA_SUPPORT` (on by default on arm) |
 
 Support for each vendor is enabled by default where available and can be turned
 off with `-D<OPTION>=OFF`. Then build:

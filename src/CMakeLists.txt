@@ -221,6 +221,11 @@ if(ROCKCHIP_SUPPORT)
   target_sources(nvtop PRIVATE extract_npuinfo_rockchip.c)
 endif()
 
+if(TEGRA_SUPPORT)
+  message(STATUS "Building with NVIDIA Tegra GPU support")
+  target_sources(nvtop PRIVATE extract_gpuinfo_tegra.c)
+endif()
+
 if(METAX_SUPPORT)
   target_sources(nvtop PRIVATE extract_gpuinfo_metax.c)
 endif()

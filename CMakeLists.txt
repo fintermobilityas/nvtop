@@ -167,6 +167,15 @@ else()
   set(ROCKCHIP_SUPPORT_DEFAULT OFF)
 endif()
 
+# NVIDIA Tegra (Jetson) support through the nvgpu driver is only available on
+# Linux on arm
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+    (CMAKE_SYSTEM_PROCESSOR MATCHES "armv7" OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64"))
+  set(TEGRA_SUPPORT_DEFAULT ON)
+else()
+  set(TEGRA_SUPPORT_DEFAULT OFF)
+endif()
+
 # Intel NPU support (intel_vpu accel driver) is only available on Linux
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(INTEL_NPU_SUPPORT_DEFAULT ON)
@@ -200,6 +209,7 @@ option(ASCEND_SUPPORT "Build support for Ascend NPUs through Ascend DCMI" ${ASCE
 option(V3D_SUPPORT "Build support for Raspberrypi through v3d" ${V3D_SUPPORT_DEFAULT})
 option(TPU_SUPPORT "Build support for Google TPUs through GRPC" ${TPU_SUPPORT_DEFAULT})
 option(ROCKCHIP_SUPPORT "Enable support for Rockchip NPU" ${ROCKCHIP_SUPPORT_DEFAULT})
+option(TEGRA_SUPPORT "Build support for NVIDIA Tegra (Jetson) GPUs through the nvgpu driver" ${TEGRA_SUPPORT_DEFAULT})
 option(INTEL_NPU_SUPPORT "Build support for Intel NPUs through the intel_vpu driver" ${INTEL_NPU_SUPPORT_DEFAULT})
 option(AMD_NPU_SUPPORT "Build support for AMD NPUs through the amdxdna driver" ${AMD_NPU_SUPPORT_DEFAULT})
 option(METAX_SUPPORT "Build support for MetaX GPUs through libmxsml" ${METAX_SUPPORT_DEFAULT})
