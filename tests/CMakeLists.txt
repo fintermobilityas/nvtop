@@ -240,10 +240,12 @@ if(BUILD_TESTING AND TEGRA_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(tegraTests PRIVATE HAS_REALLOCARRAY)
   endif()
   set_property(TARGET tegraTests PROPERTY C_STANDARD 11)
-  target_link_libraries(tegraTests PRIVATE m ${CMAKE_DL_LIBS})
+  find_package(Threads REQUIRED)
+  target_link_libraries(tegraTests PRIVATE m Threads::Threads ${CMAKE_DL_LIBS})
   add_sanitizers(tegraTests)
-  foreach (test_case nvmap_clients nvmap_other_format nvmap_client_line load_mean device_root device_user
-                    device_unreadable device_other)
+  foreach (test_case nvmap_clients nvmap_incomplete nvmap_client_line device_root device_user pid_namespace
+                    gpu_counters video_engines sampler_thread device_unreadable trip_points sensors_renumbered
+                    device_other)
     add_test(NAME Tegra.${test_case} COMMAND tegraTests ${test_case})
   endforeach()
 endif()

@@ -347,6 +347,9 @@ the Kepler generation onward are generally supported; see the
 [NVML documentation](http://docs.nvidia.com/deploy/nvml-api/nvml-api-reference.html#nvml-api-reference)
 for compatibility details.
 
+The integrated GPU of Jetson modules has no NVML; see
+[NVIDIA Tegra](#nvidia-tegra).
+
 GPUs that report their memory temperature (datacenter GPUs) show it after the
 memory clock, as in `MEM 1215MHz  38°C`. It turns yellow within 5°C of the
 memory's maximum operating temperature and red past it, as the GPU temperature
@@ -440,33 +443,47 @@ temperature, and utilization.
 
 The integrated GPU of NVIDIA Jetson modules is supported through the sysfs
 files of the `nvgpu` driver of Linux for Tegra; NVML is not needed. It has been
-tested on a Jetson AGX Xavier with L4T R35 (kernel 5.10). Other modules are
+tested on a Jetson AGX Xavier with L4T R35.7 (kernel 5.10). Other modules are
 listed by the chip name of their GPU and show what their kernel exposes under
 the same names.
 
 | Information | Source | Requires |
 | --- | --- | --- |
-| GPU utilization, clock | `load` and devfreq of the GPU device | |
+| GPU utilization | `counters` of the GPU device, or its `load` | |
+| GPU clock | devfreq of the GPU device | |
 | Encode and decode utilization | `load` of the NVENC and NVDEC devices | |
 | Temperature, slowdown and shutdown thresholds | thermal zone `GPU-therm` | |
 | Fan speed | `pwmfan` and `pwm_tach` hwmon devices | |
 | Power | rail labelled `GPU` of the `ina3221` hwmon device | root |
-| Processes and their memory | nvmap client list in debugfs | root |
+| Processes and nvmap memory | nvmap client list in debugfs | readable debugfs (root), initial PID namespace |
 
-The `load` files only cover the last few milliseconds, so NVTOP reads them 16
-times over 75 ms at each refresh and shows the mean: a sample of the load, not
-a measure over the whole refresh interval. With two encoders or decoders, the
-rate is their average and the busiest one is shown behind it. The fan is the
-one of the module, which cools the whole SoC.
+The GPU utilization is the share of busy cycles between two refreshes. The
+first refresh, a refresh more than 5 seconds after the previous one, and a GPU
+that was powered off in between show the `load` file instead, which only covers
+some milliseconds.
 
-The GPU shares the RAM of the system. Linux for Tegra only accounts the memory
-allocated through nvmap in debugfs, so a user who is not root sees the
-[system RAM](#reading-the-display) and no process. Run as root, NVTOP lists the
-nvmap memory of each process and derives the GPU memory from it. This covers
-the users of the video and camera engines too, as nvmap does not tell them
-apart from the users of the GPU.
+The video engines only have such a `load` file. NVTOP reads it every 20 ms in
+a thread and shows the mean of the reads since the previous refresh: a sample
+of the load, not a measure of it. With two encoders or decoders, the rate is
+their average and the busiest one is shown behind it.
 
-Tegra reports no utilization per process. The load of the video image
+The fan is the one of the module, which cools the whole SoC.
+
+The GPU shares the RAM of the system, and Linux for Tegra only accounts what is
+allocated through nvmap, in debugfs. Where NVTOP can read
+`/sys/kernel/debug/nvmap/iovmm/clients`, which needs root, it lists the nvmap
+memory of each process, and `MEM` shows their sum as the used memory. This is
+the nvmap memory of the user processes, not of the GPU alone: it includes
+what they allocated for the camera and the video engines, and leaves out what
+the kernel holds. Otherwise NVTOP shows the
+[system RAM](#reading-the-display) and no process.
+
+The client list has the PIDs of the host. In a container with its own PID
+namespace they are those of other processes, so NVTOP lists no process there,
+even with the debugfs of the host.
+
+Tegra reports no utilization per process, and does not tell which processes
+use the GPU for graphics or for compute. The load of the video image
 compositor (VIC) is not shown.
 
 ### MetaX
