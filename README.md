@@ -4,10 +4,10 @@ NVTOP stands for Neat Videocard TOP, a GPU and accelerator task monitor with an
 interface similar to htop. It displays utilization, memory, temperature, power,
 and running processes for multiple devices.
 
-NVTOP supports AMD, Apple, Huawei Ascend, Intel, NVIDIA, Qualcomm Adreno,
-Broadcom VideoCore, Rockchip, MetaX, Enflame, Tenstorrent, Iluvatar CoreX,
-T-Head PPU, and Intel Gaudi devices. Available metrics depend on your hardware,
-driver, and operating system.
+NVTOP supports AMD, Apple, Huawei Ascend, Intel, NVIDIA, NVIDIA Tegra (Jetson),
+Qualcomm Adreno, Broadcom VideoCore, Rockchip, MetaX, Enflame, Tenstorrent,
+Iluvatar CoreX, T-Head PPU, and Intel Gaudi devices. Available metrics depend
+on your hardware, driver, and operating system.
 
 ![NVTOP interface](screenshot/NVTOP_ex1.png)
 
@@ -453,8 +453,7 @@ for by the names NVIDIA documents, and were not tested.
 | GPU utilization | `counters` of the GPU device, or its `load` | |
 | GPU clock | devfreq of the GPU device | |
 | Encode and decode utilization | `load` of the NVENC and NVDEC devices | |
-| Memory clock | clock `emc` in debugfs | readable debugfs (root) |
-| Highest memory clock | clock `emc` in debugfs and `nvpmodel_emc_cap` | |
+| Memory clock and its maximum | clock `emc` in debugfs, `nvpmodel_emc_cap` | readable debugfs (root) |
 | Temperature, slowdown and shutdown thresholds | thermal zone of the GPU | |
 | Fan speed | `pwmfan` and `pwm_tach` hwmon devices | |
 | Power | rail of the GPU of the `ina3221` hwmon device | root |
@@ -474,7 +473,8 @@ With two encoders or decoders, the rate is their average and the busiest one
 is shown behind it.
 
 The memory clock is the one of the RAM, which the GPU shares (the EMC clock).
-Its current rate needs root; the highest rate the power mode allows does not.
+Its rate needs root. Its maximum is the lowest of the highest rate of the
+clock and of the limits the power mode sets, and is only shown with the rate.
 The fan is the one of the module, which cools the whole SoC. Power is only
 shown where the GPU has a rail of its own.
 

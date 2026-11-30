@@ -541,8 +541,9 @@ static bool device_user_test(const char *root) {
   CHECK(info);
   sweep_and_refresh(info);
   CHECK(DYNAMIC_IS(info, gpu_util_rate, 26));
-  /* The clock of the memory is in debugfs; the highest one the power mode allows is not. */
-  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
+  /* The clock of the memory is in debugfs. The highest one the power mode allows is not, but is not shown without
+   * the clock: the interface would show it in its place. */
+  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_UNSET(info, mem_clock_speed_max));
   CHECK(DYNAMIC_IS(info, encoder_rate, 20) && DYNAMIC_IS(info, decoder_rate, 50));
   CHECK(DYNAMIC_UNSET(info, power_draw));
 
@@ -562,7 +563,7 @@ static bool device_user_test(const char *root) {
 }
 
 /* The clock of the memory: the rate of the firmware before the one Linux remembers, and as maximum the lowest of the
- * highest rate and of the limits that are set. Each is reported by itself. */
+ * highest rate and of the limits that are set. A rate has no need of a maximum; a maximum is not shown alone. */
 static bool memory_clock_test(const char *root) {
   struct gpu_info *info = discover();
   CHECK(info);
@@ -583,13 +584,13 @@ static bool memory_clock_test(const char *root) {
   gpuinfo_tegra_refresh_dynamic_info(info);
   CHECK(DYNAMIC_IS(info, mem_clock_speed_max, 2133));
 
-  /* Without the debugfs of the firmware, the rate Linux remembers; and a maximum without a rate. */
+  /* Without the debugfs of the firmware, the rate Linux remembers; without either, nothing. */
   CHECK(remove_file(root, EMC_BPMP "rate"));
   gpuinfo_tegra_refresh_dynamic_info(info);
   CHECK(DYNAMIC_IS(info, mem_clock_speed, 204) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
   CHECK(remove_file(root, EMC_CLK "clk_rate"));
   gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
+  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_UNSET(info, mem_clock_speed_max));
   /* A rate without a maximum: a clock that is not set or not a number is no clock. */
   CHECK(write_file(root, EMC_BPMP "rate", "2132999999\n") && write_file(root, EMC_BPMP "max_rate", "0\n"));
   CHECK(write_file(root, EMC_CLK "clk_max_rate", "-1\n") && write_file(root, EMC_CAP "emc", "none\n"));
@@ -670,6 +671,9 @@ static bool gpu_counters_test(const char *root) {
   busy &= TEGRA_COUNTER_MASK;
   total &= TEGRA_COUNTER_MASK;
   CHECK(refresh_counters(root, info, SECOND, busy += 7 * M, total += 7 * M) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 207 * M) == 10);
+  /* The same after the GPU was off for most of a second: 10.7 million busy cycles of 10.7 million counted. */
+  CHECK(refresh_counters(root, info, SECOND, busy += 10700000, total += 10700000) == 90);
   CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 207 * M) == 10);
   /* The GPU was powered off and on: the counters are lower than before by what no second makes. */
   CHECK(refresh_counters(root, info, SECOND, busy = M, total = 9 * M) == 90);
@@ -962,6 +966,8 @@ static bool device_unreadable_test(const char *root) {
   CHECK(info);
   gpuinfo_tegra_refresh_dynamic_info(info);
   CHECK(DYNAMIC_UNSET(info, gpu_util_rate) && DYNAMIC_IS(info, gpu_clock_speed_max, UINT_MAX));
+  /* The PWM duty is still the 256 of the start of the test, which is not one. */
+  CHECK(DYNAMIC_UNSET(info, fan_speed) && DYNAMIC_IS(info, fan_rpm, UINT_MAX));
   return true;
 }
 
@@ -1022,6 +1028,10 @@ static bool sensors_renumbered_test(const char *root) {
   CHECK(DYNAMIC_IS(info, gpu_temp, 61));
   CHECK(STATIC_IS(info, temperature_slowdown_threshold, 85) && STATIC_UNSET(info, temperature_shutdown_threshold));
   CHECK(DYNAMIC_UNSET(info, fan_rpm) && DYNAMIC_IS(info, fan_speed, 47));
+  /* The PWM fan driver of Linux has the speed itself, where there is no tachometer device. */
+  CHECK(write_file(root, "hwmon/hwmon4/fan1_input", "1830\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, fan_rpm, 1830));
 
   /* No rail of the GPU and no zone any more: no power, temperature or threshold, rather than those of another
    * rail or zone. */

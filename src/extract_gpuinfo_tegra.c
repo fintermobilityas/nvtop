@@ -742,6 +742,7 @@ void gpuinfo_tegra_shutdown(void) {
   tegra_gpu = NULL;
 }
 
+// The backend has no error to tell: what cannot be read is not shown.
 const char *gpuinfo_tegra_last_error_string(void) { return "Err"; }
 
 bool gpuinfo_tegra_get_device_handles(struct list_head *devices, unsigned *count) {
@@ -830,8 +831,9 @@ static bool tegra_read_mhz(const char *directory, const char *file, unsigned *mh
 // and its debugfs has the rate it runs at; the rate the clock framework of
 // Linux remembers stands in where that is missing. Both need root. The maximum
 // is the lowest of the highest rate of the clock and of the limits set on it:
-// the one of the clock framework, and the two of the power mode, of which
-// every user can read the first.
+// the one of the clock framework, and the two of the power mode. Every user
+// can read the first of these, but the maximum is only reported with the
+// rate: the interface shows a maximum without a rate in the place of the rate.
 static void tegra_refresh_memory_clock(struct gpuinfo_dynamic_info *dynamic_info) {
   const struct {
     const char *directory, *file;
@@ -842,8 +844,9 @@ static void tegra_refresh_memory_clock(struct gpuinfo_dynamic_info *dynamic_info
       {tegra_emc_cap_dir, "emc_iso_cap"},
   };
   unsigned rate, lowest = 0;
-  if (tegra_read_mhz(tegra_emc_bpmp_clk_dir, "rate", &rate) || tegra_read_mhz(tegra_emc_clk_dir, "clk_rate", &rate))
-    SET_GPUINFO_DYNAMIC(dynamic_info, mem_clock_speed, rate);
+  if (!tegra_read_mhz(tegra_emc_bpmp_clk_dir, "rate", &rate) && !tegra_read_mhz(tegra_emc_clk_dir, "clk_rate", &rate))
+    return;
+  SET_GPUINFO_DYNAMIC(dynamic_info, mem_clock_speed, rate);
   for (unsigned i = 0; i < sizeof(maxima) / sizeof(maxima[0]); ++i) {
     if (tegra_read_mhz(maxima[i].directory, maxima[i].file, &rate) && (!lowest || rate < lowest))
       lowest = rate;
@@ -886,9 +889,13 @@ void gpuinfo_tegra_refresh_dynamic_info(struct gpu_info *_gpu_info) {
 
   // The fan of the module, which cools the whole SoC: the PWM duty the kernel
   // asks for (0 to 255) as a percentage, and the speed the tachometer measures.
+  // The speed is in the fan1_input file of the PWM fan where its driver is the
+  // one of Linux, as NVIDIA documents for L4T R36; that was not tried.
   if (tegra_read_ull(gpu_info->fan_pwm_path, "pwm1", &value) && value <= TEGRA_PWM_MAX)
     SET_GPUINFO_DYNAMIC(dynamic_info, fan_speed, (unsigned)((value * 100 + TEGRA_PWM_MAX / 2) / TEGRA_PWM_MAX));
-  if (tegra_read_ull(gpu_info->fan_rpm_path, "rpm", &value) && value <= UINT_MAX)
+  if ((tegra_read_ull(gpu_info->fan_rpm_path, "rpm", &value) ||
+       tegra_read_ull(gpu_info->fan_pwm_path, "fan1_input", &value)) &&
+      value <= UINT_MAX)
     SET_GPUINFO_DYNAMIC(dynamic_info, fan_rpm, (unsigned)value);
 
   // Power of the GPU rail: its bus voltage in mV times its current in mA, which
