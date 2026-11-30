@@ -5,6 +5,7 @@
 #include "../src/extract_gpuinfo_tegra.c"
 
 #include <ftw.h>
+#include <poll.h>
 
 #define CHECK(condition)                                                                                               \
   do {                                                                                                                 \
@@ -42,7 +43,8 @@ static const struct gpu_process *find_process(const struct gpu_info *info, pid_t
 }
 
 /* The clients file as nvmap prints it, with the lines of the kernel, of a client
- * without memory and of the total, which are not processes to list. */
+ * without memory and of the total, which are not processes to list. The processes
+ * are those of the proc directory of the fixtures. */
 static bool check_clients_fixture(const struct gpu_info *info) {
   const struct {
     pid_t pid;
@@ -85,106 +87,135 @@ static bool nvmap_clients(void) {
   return true;
 }
 
-/* Only a whole list is one: a header, clients and nothing else, and the total. */
-static bool nvmap_incomplete(void) {
 #define HEADER "CLIENT                        PROCESS      PID        SIZE\n"
 #define CLIENT "user                   gst-launch-1.0     1642       3756K\n"
 #define KERNEL "display                        kernel        0       8192K\n"
 #define TOTAL "total                                               11948K\n"
-  const struct {
-    const char *content;
-    bool ok;
-    unsigned processes;
-  } cases[] = {
-      {HEADER CLIENT KERNEL TOTAL, true, 1},
-      /* Nobody uses nvmap */
-      {HEADER "total                                                   0K\n", true, 0},
-      /* Only clients that are skipped on purpose */
-      {HEADER KERNEL "user                   nvargus-daemon     1019          0K\n" TOTAL, true, 0},
-      {"", false, 0},
-      /* Cut after the header, in a client, and before the total */
-      {HEADER, false, 0},
-      {HEADER CLIENT "user                             Xorg     13", false, 0},
-      {HEADER CLIENT, false, 0},
-      /* Not the columns of the list */
-      {"CLIENT PROCESS PID\n" CLIENT TOTAL, false, 0},
-      {"CLIENTS PROCESS PID SIZE\n" CLIENT TOTAL, false, 0},
-      {"HANDLE CLIENT PROCESS PID SIZE\n" CLIENT TOTAL, false, 0},
-      {CLIENT TOTAL, false, 0},
-      /* A line that is neither a client nor the total */
-      {HEADER CLIENT "user                             Xorg     1318      61440M\n" TOTAL, false, 0},
-      {HEADER CLIENT "\n" TOTAL, false, 0},
-      {HEADER CLIENT "sum                                                 11948K\n", false, 0},
-      /* Something after the total */
-      {HEADER CLIENT TOTAL CLIENT, false, 0},
-      {HEADER CLIENT TOTAL TOTAL, false, 0},
-  };
-  bool ok = true;
+
+/* Reads a client list given as a string. The number of processes listed, or -1 for a list that is refused. */
+static int read_clients(const char *list) {
+  char content[1024];
   struct gpu_info info = {0};
-  for (unsigned i = 0; ok && i < sizeof(cases) / sizeof(*cases); ++i) {
-    char content[512];
-    snprintf(content, sizeof(content), "%s", cases[i].content);
-    /* fmemopen() refuses an empty buffer: the empty list is an empty file. */
-    FILE *file = content[0] ? fmemopen(content, strlen(content), "r") : tmpfile();
-    ok = file != NULL;
-    if (!ok)
-      break;
-    info.processes_count = 0;
-    bool parsed = tegra_read_nvmap_clients(file, &info);
-    fclose(file);
-    ok = parsed == cases[i].ok && (!parsed || info.processes_count == cases[i].processes);
-    if (!ok)
-      fprintf(stderr, "nvmap_incomplete: case %u\n", i);
-  }
+  snprintf(content, sizeof(content), "%s", list);
+  /* fmemopen() refuses an empty buffer: the empty list is an empty file. */
+  FILE *file = content[0] ? fmemopen(content, strlen(content), "r") : tmpfile();
+  if (!file)
+    return -2;
+  bool ok = tegra_read_nvmap_clients(file, &info);
+  int processes = ok ? (int)info.processes_count : -1;
+  fclose(file);
   free(info.processes);
-  CHECK(ok);
+  return processes;
+}
+
+/* Only a whole list is one: a header, clients and nothing else, and the total. */
+static bool nvmap_incomplete(void) {
+  CHECK(read_clients(HEADER CLIENT KERNEL TOTAL) == 1);
+  /* Nobody uses nvmap */
+  CHECK(read_clients(HEADER "total                                                   0K\n") == 0);
+  /* Only clients that are skipped on purpose */
+  CHECK(read_clients(HEADER KERNEL "user                   nvargus-daemon     1019          0K\n" TOTAL) == 0);
+  CHECK(read_clients("") == -1);
+  /* Cut after the header, in a client, and before the total */
+  CHECK(read_clients(HEADER) == -1);
+  CHECK(read_clients(HEADER CLIENT "user                             Xorg     13") == -1);
+  CHECK(read_clients(HEADER CLIENT) == -1);
+  /* Not the columns of the list */
+  CHECK(read_clients("CLIENT PROCESS PID\n" CLIENT TOTAL) == -1);
+  CHECK(read_clients("CLIENTS PROCESS PID SIZE\n" CLIENT TOTAL) == -1);
+  CHECK(read_clients("HANDLE CLIENT PROCESS PID SIZE\n" CLIENT TOTAL) == -1);
+  CHECK(read_clients("CLIENT PROCESS PID SIZE STATE\n" CLIENT TOTAL) == -1);
+  CHECK(read_clients(CLIENT TOTAL) == -1);
+  /* A line that is neither a client nor the total */
+  CHECK(read_clients(HEADER CLIENT "user                             Xorg     1318      61440M\n" TOTAL) == -1);
+  CHECK(read_clients(HEADER CLIENT "\n" TOTAL) == -1);
+  CHECK(read_clients(HEADER CLIENT "sum                                                 11948K\n") == -1);
+  /* A client without the name of a client */
+  CHECK(read_clients(HEADER "                                         1642       3756K\n" TOTAL) == -1);
+  CHECK(read_clients(HEADER "   gst-launch-1.0     1642       3756K\n" TOTAL) == -1);
+  /* The kernel prints the name of a process as it is: one with a new line makes two lines that are no clients. */
+  CHECK(read_clients(HEADER "user                         gst-laun\nch-1.0     1642       3756K\n" TOTAL) == -1);
+  /* Something after the total */
+  CHECK(read_clients(HEADER CLIENT TOTAL CLIENT) == -1);
+  CHECK(read_clients(HEADER CLIENT TOTAL TOTAL) == -1);
 
   /* A file of another format whose lines would parse as clients. */
   FILE *file = open_fixture("other_format");
   CHECK(file);
   struct gpu_info other = {0};
-  ok = tegra_read_nvmap_clients(file, &other);
+  bool ok = tegra_read_nvmap_clients(file, &other);
   fclose(file);
   free(other.processes);
   CHECK(!ok);
   return true;
 }
 
+/* nvmap keeps printing the PID of the task that opened a client after that task is gone. A client is listed while the
+ * process of that PID still has the name nvmap prints: 1642 is gst-launch-1.0 and 2345 is "Web Content" in the proc
+ * directory of the fixtures, and there is no 777. The list is whole all the same. */
+static bool nvmap_stale_pid(void) {
+  CHECK(read_clients(HEADER CLIENT TOTAL) == 1);
+  /* The PID went to another process, or to none. */
+  CHECK(read_clients(HEADER "user                           ffmpeg     1642       3756K\n" TOTAL) == 0);
+  CHECK(read_clients(HEADER "user                   gst-launch-1.0      777       3756K\n" TOTAL) == 0);
+  CHECK(read_clients(HEADER CLIENT "user                           ffmpeg     1318       3756K\n" TOTAL) == 1);
+  /* Not the same name: a part of it, more than it, or none */
+  CHECK(read_clients(HEADER "user                       gst-launch     1642       3756K\n" TOTAL) == 0);
+  CHECK(read_clients(HEADER "user               my gst-launch-1.0     1642       3756K\n" TOTAL) == 0);
+  CHECK(read_clients(HEADER "user                                      1642       3756K\n" TOTAL) == 0);
+  /* A name with a space is compared whole. */
+  CHECK(read_clients(HEADER "user                      Web Content     2345       1024K\n" TOTAL) == 1);
+  CHECK(read_clients(HEADER "user                          Content     2345       1024K\n" TOTAL) == 0);
+  return true;
+}
+
 static bool nvmap_client_line(void) {
   const struct {
     const char *line;
-    bool ok;
+    enum tegra_nvmap_line kind;
     pid_t pid;
     unsigned long long bytes;
+    const char *name;
   } cases[] = {
-      {"user                   gst-launch-1.0     1642       3756K\n", true, 1642, KiB(3756)},
-      {"user                   nvargus-daemon     1019          0K\n", true, 1019, 0},
-      {"user                      Web Content     2345       1024K\n", true, 2345, KiB(1024)},
-      {"display                        kernel        0       8192K\n", true, 0, KiB(8192)},
-      {"user x 1 2K", true, 1, KiB(2)},
-      {"CLIENT                        PROCESS      PID        SIZE\n", false, 0, 0},
-      {"total                                                    4272812K\n", false, 0, 0},
-      {"user                             Xorg     1318      61440\n", false, 0, 0},
-      {"user                             Xorg     1318      61440M\n", false, 0, 0},
-      {"user                             Xorg     -1318     61440K\n", false, 0, 0},
-      {"user                             Xorg     1318     -61440K\n", false, 0, 0},
-      {"user                             Xorg     0x52      61440K\n", false, 0, 0},
-      {"user                             Xorg 99999999999        1K\n", false, 0, 0},
-      {"user                             Xorg     1318 18014398509481984K\n", false, 0, 0},
-      {"1318      61440K\n", false, 0, 0},
-      {"61440K\n", false, 0, 0},
-      {"K\n", false, 0, 0},
-      {"\n", false, 0, 0},
-      {"", false, 0, 0},
+      {"user                   gst-launch-1.0     1642       3756K\n", TEGRA_NVMAP_CLIENT, 1642, KiB(3756),
+       "gst-launch-1.0"},
+      {"user                   nvargus-daemon     1019          0K\n", TEGRA_NVMAP_CLIENT, 1019, 0, "nvargus-daemon"},
+      {"user                      Web Content     2345       1024K\n", TEGRA_NVMAP_CLIENT, 2345, KiB(1024),
+       "Web Content"},
+      {"display                        kernel        0       8192K\n", TEGRA_NVMAP_CLIENT, 0, KiB(8192), "kernel"},
+      {"a-client-name-longer-than-its-column 0123456789abcde 4194304 1K\n", TEGRA_NVMAP_CLIENT, 4194304, KiB(1),
+       "0123456789abcde"},
+      {"user x 1 2K", TEGRA_NVMAP_CLIENT, 1, KiB(2), "x"},
+      /* A process without a name */
+      {"user                                         7          4K\n", TEGRA_NVMAP_CLIENT, 7, KiB(4), ""},
+      {"total                                                    4272812K\n", TEGRA_NVMAP_TOTAL, 0, KiB(4272812), NULL},
+      {"total 0K", TEGRA_NVMAP_TOTAL, 0, 0, NULL},
+      {"CLIENT                        PROCESS      PID        SIZE\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"user                             Xorg     1318      61440\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"user                             Xorg     1318      61440M\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"user                             Xorg     -1318     61440K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"user                             Xorg     1318     -61440K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"user                             Xorg     0x52      61440K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"user                             Xorg 99999999999        1K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"user                             Xorg     1318 18014398509481984K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"   1234 4K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"1318      61440K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"61440K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"K\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"\n", TEGRA_NVMAP_OTHER, 0, 0, NULL},
+      {"", TEGRA_NVMAP_OTHER, 0, 0, NULL},
   };
   for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
     char line[128];
     pid_t pid = -1;
     unsigned long long bytes = 0;
+    const char *name = NULL;
     snprintf(line, sizeof(line), "%s", cases[i].line);
-    CHECK(tegra_parse_nvmap_client(line, &pid, &bytes) == cases[i].ok);
-    if (cases[i].ok)
-      CHECK(pid == cases[i].pid && bytes == cases[i].bytes);
+    CHECK(tegra_parse_nvmap_line(line, &pid, &bytes, &name) == cases[i].kind);
+    if (cases[i].kind != TEGRA_NVMAP_OTHER)
+      CHECK(bytes == cases[i].bytes);
+    if (cases[i].kind == TEGRA_NVMAP_CLIENT)
+      CHECK(pid == cases[i].pid && name && !strcmp(name, cases[i].name));
   }
   return true;
 }
@@ -230,15 +261,24 @@ static bool copy_fixture(const char *fixture, const char *root, const char *name
   return write_file(root, name, content);
 }
 
-/* A GPU bound to the driver: the device, and the link to it in the directory of the driver, as the kernel lays them
- * out. */
+/* A device bound to a driver, as the kernel lays it out: its directory, with a link to its driver and one to its bus,
+ * and its uevent file with its compatibles. */
+static bool add_device(const char *root, const char *directory, const char *name, const char *compatibles) {
+  char file[PATH_MAX];
+  snprintf(file, sizeof(file), "%s/%s/uevent", directory, name);
+  CHECK(write_file(root, file, compatibles));
+  snprintf(file, sizeof(file), "%s/%s/subsystem", directory, name);
+  CHECK(write_file(root, file, ""));
+  snprintf(file, sizeof(file), "%s/%s/driver", directory, name);
+  CHECK(write_file(root, file, ""));
+  return true;
+}
+
+/* A GPU bound to the driver: the device, and the link to it in the directory of the driver. */
 static bool add_gpu(const char *root, const char *name, const char *compatible) {
   char file[PATH_MAX], uevent[256], target[PATH_MAX];
-  snprintf(file, sizeof(file), "devices/%s/uevent", name);
   snprintf(uevent, sizeof(uevent), "DRIVER=gk20a\nOF_NAME=gv11b\nOF_COMPATIBLE_0=%s\nOF_COMPATIBLE_N=1\n", compatible);
-  CHECK(write_file(root, file, uevent));
-  snprintf(file, sizeof(file), "devices/%s/subsystem", name);
-  CHECK(write_file(root, file, ""));
+  CHECK(add_device(root, "devices", name, uevent));
   snprintf(file, sizeof(file), "%s/drivers/gk20a/%s", root, name);
   snprintf(target, sizeof(target), "../../devices/%s", name);
   CHECK(symlink(target, file) == 0);
@@ -251,6 +291,11 @@ static bool add_gpu(const char *root, const char *name, const char *compatible) 
 #define POWER "hwmon/hwmon3/"
 #define EMC_CLK "debug/clk/emc/"
 #define EMC_BPMP "debug/bpmp/debug/clk/emc/"
+#define EMC_CAP "nvpmodel_emc_cap/"
+#define NVENC "platform/154c0000.nvenc/"
+#define NVENC1 "platform/15a80000.nvenc1/"
+#define NVDEC "platform/15480000.nvdec/"
+#define NVDEC1 "platform/15140000.nvdec1/"
 
 /* The files the backend reads on a Jetson AGX Xavier with L4T R35.7, as root sees them, with the values of a busy
  * system. */
@@ -273,27 +318,36 @@ static bool make_xavier(const char *root) {
   CHECK(write_file(root, DEVFREQ "max_freq", "1377000000\n"));
 
   const struct {
-    const char *name, *compatible, *load;
+    const char *name, *uevent, *load;
   } engines[] = {
-      {"15480000.nvdec", "nvidia,tegra194-nvdec", "0\n"},   {"15140000.nvdec1", "nvidia,tegra194-nvdec", "1000\n"},
-      {"154c0000.nvenc", "nvidia,tegra194-nvenc", "304\n"}, {"15a80000.nvenc1", "nvidia,tegra194-nvenc", "95\n"},
-      {"15340000.vic", "nvidia,tegra194-vic", "500\n"},     {"15380000.nvjpg", "nvidia,tegra194-nvjpg", NULL},
+      {"15480000.nvdec", "DRIVER=nvdec\nOF_COMPATIBLE_0=nvidia,tegra194-nvdec\nOF_COMPATIBLE_N=1\n", "0\n"},
+      {"15140000.nvdec1", "DRIVER=nvdec\nOF_COMPATIBLE_0=nvidia,tegra194-nvdec\nOF_COMPATIBLE_N=1\n", "1000\n"},
+      {"154c0000.nvenc", "DRIVER=falcon\nOF_COMPATIBLE_0=nvidia,tegra194-nvenc\nOF_COMPATIBLE_N=1\n", "304\n"},
+      /* The compatible of an encoder is not always the first one. */
+      {"15a80000.nvenc1",
+       "DRIVER=falcon\nOF_COMPATIBLE_0=nvidia,tegra194-nvenc1\nOF_COMPATIBLE_1=nvidia,tegra194-nvenc\n"
+       "OF_COMPATIBLE_N=2\n",
+       "95\n"},
+      {"15340000.vic", "DRIVER=falcon\nOF_COMPATIBLE_0=nvidia,tegra194-vic\nOF_COMPATIBLE_N=1\n", "500\n"},
+      {"15380000.nvjpg", "DRIVER=falcon\nOF_COMPATIBLE_0=nvidia,tegra194-nvjpg\nOF_COMPATIBLE_N=1\n", NULL},
+      /* A platform device with a load file and no device tree node */
+      {"serial8250", "DRIVER=serial8250\n", "1\n"},
   };
   for (unsigned i = 0; i < sizeof(engines) / sizeof(*engines); ++i) {
-    char name[PATH_MAX], uevent[256];
-    snprintf(name, sizeof(name), "platform/%s/uevent", engines[i].name);
-    snprintf(uevent, sizeof(uevent), "DRIVER=falcon\nOF_COMPATIBLE_0=%s\nOF_COMPATIBLE_N=1\n", engines[i].compatible);
-    CHECK(write_file(root, name, uevent));
+    char name[PATH_MAX];
+    CHECK(add_device(root, "platform", engines[i].name, engines[i].uevent));
     snprintf(name, sizeof(name), "platform/%s/load", engines[i].name);
     if (engines[i].load)
       CHECK(write_file(root, name, engines[i].load));
   }
-  /* A platform device with a load file and no device tree node. */
-  CHECK(write_file(root, "platform/serial8250/load", "1\n"));
-  CHECK(write_file(root, "platform/serial8250/uevent", "DRIVER=serial8250\n"));
+  /* An encoder that no driver is bound to */
+  CHECK(write_file(root, "platform/15b00000.nvenc2/uevent", "OF_COMPATIBLE_0=nvidia,tegra194-nvenc\n"));
+  CHECK(write_file(root, "platform/15b00000.nvenc2/load", "1000\n"));
 
   CHECK(write_file(root, "thermal/thermal_zone0/type", "CPU-therm\n"));
   CHECK(write_file(root, "thermal/thermal_zone0/temp", "61000\n"));
+  CHECK(write_file(root, "thermal/thermal_zone0/trip_point_0_type", "passive\n"));
+  CHECK(write_file(root, "thermal/thermal_zone0/trip_point_0_temp", "85000\n"));
   CHECK(write_file(root, THERMAL "type", "GPU-therm\n"));
   CHECK(write_file(root, THERMAL "temp", "57500\n"));
   CHECK(write_file(root, THERMAL "trip_point_0_type", "critical\n"));
@@ -322,26 +376,28 @@ static bool make_xavier(const char *root) {
 
   CHECK(copy_fixture("clients", root, "nvmap/clients"));
 
-  /* The clock of the memory at 1600 MHz. No limit is set on it: the clock framework then prints the largest number. */
-  CHECK(write_file(root, EMC_CLK "clk_rate", "1600000000\n"));
-  CHECK(write_file(root, EMC_CLK "clk_max_rate", "18446744073709551615\n"));
+  /* The clock of the memory runs at 1600 MHz of its 2133. The clock framework of Linux still has the rate it last
+   * heard of, and no limit: it then prints the largest number. The power mode sets none either. */
   CHECK(write_file(root, EMC_BPMP "rate", "1600000000\n"));
   CHECK(write_file(root, EMC_BPMP "max_rate", "2133000000\n"));
-  CHECK(write_file(root, "nvpmodel_emc_cap/emc", "2133000000\n"));
+  CHECK(write_file(root, EMC_CLK "clk_rate", "204000000\n"));
+  CHECK(write_file(root, EMC_CLK "clk_max_rate", "18446744073709551615\n"));
+  CHECK(write_file(root, EMC_CAP "emc", "2133000000\n"));
+  CHECK(write_file(root, EMC_CAP "emc_iso_cap", "0\n"));
 
   snprintf(gk20a_driver_dir, sizeof(gk20a_driver_dir), "%s/drivers/gk20a", root);
   snprintf(platform_devices_dir, sizeof(platform_devices_dir), "%s/platform", root);
   snprintf(thermal_class_dir, sizeof(thermal_class_dir), "%s/thermal", root);
   snprintf(hwmon_class_dir, sizeof(hwmon_class_dir), "%s/hwmon", root);
   snprintf(nvmap_clients_file, sizeof(nvmap_clients_file), "%s/nvmap/clients", root);
+  snprintf(emc_clk_dir, sizeof(emc_clk_dir), "%s/debug/clk/emc", root);
+  snprintf(emc_bpmp_clk_dir, sizeof(emc_bpmp_clk_dir), "%s/debug/bpmp/debug/clk/emc", root);
+  snprintf(emc_cap_dir, sizeof(emc_cap_dir), "%s/nvpmodel_emc_cap", root);
   tegra_gk20a_driver_dir = gk20a_driver_dir;
   tegra_platform_devices_dir = platform_devices_dir;
   tegra_thermal_class_dir = thermal_class_dir;
   tegra_hwmon_class_dir = hwmon_class_dir;
   tegra_nvmap_clients_file = nvmap_clients_file;
-  snprintf(emc_clk_dir, sizeof(emc_clk_dir), "%s/debug/clk/emc", root);
-  snprintf(emc_bpmp_clk_dir, sizeof(emc_bpmp_clk_dir), "%s/debug/bpmp/debug/clk/emc", root);
-  snprintf(emc_cap_dir, sizeof(emc_cap_dir), "%s/nvpmodel_emc_cap", root);
   tegra_emc_clk_dir = emc_clk_dir;
   tegra_emc_bpmp_clk_dir = emc_bpmp_clk_dir;
   tegra_emc_cap_dir = emc_cap_dir;
@@ -365,7 +421,7 @@ static bool on_xavier(bool (*test)(const char *root)) {
   if (tegra_gpu)
     free(tegra_gpu->base.processes);
   gpuinfo_tegra_shutdown();
-  if (tegra_gpu || tegra_sampler_started) {
+  if (tegra_gpu) {
     fprintf(stderr, "%s: the backend did not shut down\n", root);
     ok = false;
   }
@@ -387,9 +443,18 @@ static struct gpu_info *discover(void) {
   return &tegra_gpu->base;
 }
 
+/* What the sampler thread does at each of its turns, and a refresh. */
+static void sweep_and_refresh(struct gpu_info *info) {
+  tegra_sampler_sweep(tegra_gpu->sampler);
+  gpuinfo_tegra_refresh_dynamic_info(info);
+}
+
 #define DYNAMIC_IS(info, field, value)                                                                                 \
   (GPUINFO_DYNAMIC_FIELD_VALID(&(info)->dynamic_info, field) && (info)->dynamic_info.field == (value))
 #define DYNAMIC_UNSET(info, field) (!GPUINFO_DYNAMIC_FIELD_VALID(&(info)->dynamic_info, field))
+#define STATIC_IS(info, field, value)                                                                                  \
+  (GPUINFO_STATIC_FIELD_VALID(&(info)->static_info, field) && (info)->static_info.field == (value))
+#define STATIC_UNSET(info, field) (!GPUINFO_STATIC_FIELD_VALID(&(info)->static_info, field))
 
 /* Everything the backend reports, as root on the Xavier. */
 static bool device_root_test(const char *root) {
@@ -402,36 +467,33 @@ static bool device_root_test(const char *root) {
 
   const struct gpuinfo_static_info *static_info = &info->static_info;
   CHECK(GPUINFO_STATIC_FIELD_VALID(static_info, device_name));
-  CHECK(!strcmp(static_info->device_name, "NVIDIA Tegra Xavier (gv11b)"));
+  CHECK(!strcmp(static_info->device_name, "NVIDIA Tegra (gv11b)"));
   CHECK(static_info->integrated_graphics && static_info->memory_shared_with_host);
   CHECK(!static_info->encode_decode_shared);
-  CHECK(GPUINFO_STATIC_FIELD_VALID(static_info, temperature_shutdown_threshold));
-  CHECK(static_info->temperature_shutdown_threshold == 98);
-  CHECK(GPUINFO_STATIC_FIELD_VALID(static_info, temperature_slowdown_threshold));
-  CHECK(static_info->temperature_slowdown_threshold == 92);
+  CHECK(STATIC_IS(info, temperature_shutdown_threshold, 98) && STATIC_IS(info, temperature_slowdown_threshold, 92));
 
   gpuinfo_tegra_refresh_dynamic_info(info);
   /* The first refresh has one read of the counters: the load file, 257 per mille */
   CHECK(DYNAMIC_IS(info, gpu_util_rate, 26));
   CHECK(info->gpu_util_rate_measured);
   /* 114.75 MHz */
-  CHECK(DYNAMIC_IS(info, gpu_clock_speed, 115));
-  CHECK(DYNAMIC_IS(info, gpu_clock_speed_max, 1377));
-  /* The clock of the RAM, and the highest one the power mode allows, as no limit is set on the clock */
+  CHECK(DYNAMIC_IS(info, gpu_clock_speed, 115) && DYNAMIC_IS(info, gpu_clock_speed_max, 1377));
+  /* The clock of the RAM as the firmware runs it, and the highest one the clock has */
   CHECK(DYNAMIC_IS(info, mem_clock_speed, 1600) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
   /* The GPU zone, not the CPU one or the cooling device of the same name */
   CHECK(DYNAMIC_IS(info, gpu_temp, 57));
   /* A PWM duty of 120 out of 255 */
-  CHECK(DYNAMIC_IS(info, fan_speed, 47));
-  CHECK(DYNAMIC_IS(info, fan_rpm, 2164));
+  CHECK(DYNAMIC_IS(info, fan_speed, 47) && DYNAMIC_IS(info, fan_rpm, 2164));
   /* The rail labelled GPU, here the second one: 19168 mV x 1250 mA */
-  CHECK(DYNAMIC_IS(info, power_draw, 23960));
-  CHECK(DYNAMIC_UNSET(info, power_draw_max));
-  /* Encoders at 304 and 95 per mille, decoders at 0 and 1000; the compositor is not counted */
-  CHECK(DYNAMIC_IS(info, encoder_rate, 20));
-  CHECK(DYNAMIC_IS(info, encoder_busiest_engine_rate, 30));
-  CHECK(DYNAMIC_IS(info, decoder_rate, 50));
-  CHECK(DYNAMIC_IS(info, decoder_busiest_engine_rate, 100));
+  CHECK(DYNAMIC_IS(info, power_draw, 23960) && DYNAMIC_UNSET(info, power_draw_max));
+  /* The refresh does not read the video engines itself: nothing is known of them before the sampler read them. */
+  CHECK(DYNAMIC_UNSET(info, encoder_rate) && DYNAMIC_UNSET(info, decoder_rate));
+  CHECK(DYNAMIC_UNSET(info, encoder_busiest_engine_rate) && DYNAMIC_UNSET(info, decoder_busiest_engine_rate));
+  /* Encoders at 304 and 95 per mille, decoders at 0 and 1000. The compositor, the JPEG engine and the encoder
+   * that is not bound are not counted. */
+  sweep_and_refresh(info);
+  CHECK(DYNAMIC_IS(info, encoder_rate, 20) && DYNAMIC_IS(info, encoder_busiest_engine_rate, 30));
+  CHECK(DYNAMIC_IS(info, decoder_rate, 50) && DYNAMIC_IS(info, decoder_busiest_engine_rate, 100));
   /* The memory of the GPU is not known before the processes are */
   CHECK(DYNAMIC_UNSET(info, total_memory) && DYNAMIC_UNSET(info, used_memory));
 
@@ -454,10 +516,18 @@ static bool device_root_test(const char *root) {
   unsigned count = 1;
   CHECK(!gpuinfo_tegra_get_device_handles(&again, &count));
   CHECK(count == 0);
+
+  /* A device that stops being monitored keeps no process: the common code would not free them at the end. */
+  gpuinfo_tegra_set_monitored(info, false);
+  CHECK(!info->processes && info->processes_count == 0 && info->processes_array_size == 0);
+  gpuinfo_tegra_set_monitored(info, true);
+  gpuinfo_tegra_get_running_processes(info);
+  CHECK(info->processes_query_succeeded && check_clients_fixture(info));
   return true;
 }
 
-/* A user who is not root reads neither the power monitor nor debugfs: no power, and no claim about the processes. */
+/* A user who is not root reads neither the power monitor nor debugfs: no power, no memory clock, and no claim about
+ * the processes. */
 static bool device_user_test(const char *root) {
   /* The tests may run as root, who reads files of any mode: the files are removed instead. */
   CHECK(remove_file(root, POWER "in1_label") && remove_file(root, POWER "in2_label"));
@@ -465,10 +535,11 @@ static bool device_user_test(const char *root) {
   CHECK(remove_file(root, "nvmap/clients"));
   CHECK(remove_file(root, EMC_CLK "clk_rate") && remove_file(root, EMC_CLK "clk_max_rate"));
   CHECK(remove_file(root, EMC_BPMP "rate") && remove_file(root, EMC_BPMP "max_rate"));
+  CHECK(remove_file(root, EMC_CAP "emc_iso_cap"));
 
   struct gpu_info *info = discover();
   CHECK(info);
-  gpuinfo_tegra_refresh_dynamic_info(info);
+  sweep_and_refresh(info);
   CHECK(DYNAMIC_IS(info, gpu_util_rate, 26));
   /* The clock of the memory is in debugfs; the highest one the power mode allows is not. */
   CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
@@ -490,10 +561,46 @@ static bool device_user_test(const char *root) {
   return true;
 }
 
+/* The clock of the memory: the rate of the firmware before the one Linux remembers, and as maximum the lowest of the
+ * highest rate and of the limits that are set. Each is reported by itself. */
+static bool memory_clock_test(const char *root) {
+  struct gpu_info *info = discover();
+  CHECK(info);
+  /* The power mode limits the clock, for all its users or for the isochronous ones. */
+  CHECK(write_file(root, EMC_CAP "emc", "1866000000\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed, 1600) && DYNAMIC_IS(info, mem_clock_speed_max, 1866));
+  CHECK(write_file(root, EMC_CAP "emc_iso_cap", "1600000000\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed_max, 1600));
+  /* A limit set through the clock framework */
+  CHECK(write_file(root, EMC_CLK "clk_max_rate", "1331200000\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed_max, 1331));
+  /* The limits that are higher than the highest rate do not raise it. */
+  CHECK(write_file(root, EMC_CLK "clk_max_rate", "4000000000\n") && write_file(root, EMC_CAP "emc", "3000000000\n"));
+  CHECK(write_file(root, EMC_CAP "emc_iso_cap", "0\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed_max, 2133));
+
+  /* Without the debugfs of the firmware, the rate Linux remembers; and a maximum without a rate. */
+  CHECK(remove_file(root, EMC_BPMP "rate"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed, 204) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
+  CHECK(remove_file(root, EMC_CLK "clk_rate"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
+  /* A rate without a maximum: a clock that is not set or not a number is no clock. */
+  CHECK(write_file(root, EMC_BPMP "rate", "2132999999\n") && write_file(root, EMC_BPMP "max_rate", "0\n"));
+  CHECK(write_file(root, EMC_CLK "clk_max_rate", "-1\n") && write_file(root, EMC_CAP "emc", "none\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, mem_clock_speed, 2133) && DYNAMIC_UNSET(info, mem_clock_speed_max));
+  return true;
+}
+
 /* Outside the initial PID namespace, the PIDs of the list are those of other processes: none is listed, and the list
  * that cannot be used leaves the RAM of the system to show. */
 static bool pid_namespace_test(const char *root) {
-  (void)root;
   struct gpu_info *info = discover();
   CHECK(info);
   test_initial_pid_namespace = false;
@@ -503,9 +610,7 @@ static bool pid_namespace_test(const char *root) {
   gpuinfo_tegra_get_running_processes(info);
   CHECK(info->processes_query_succeeded && info->processes_count == 4);
   /* A list cut short is no list either, and leaves nothing of what it held. */
-  CHECK(write_file(root, "nvmap/clients",
-                   "CLIENT                        PROCESS      PID        SIZE\n"
-                   "user                   gst-launch-1.0     1642       3756K\n"));
+  CHECK(write_file(root, "nvmap/clients", HEADER CLIENT));
   gpuinfo_tegra_get_running_processes(info);
   CHECK(!info->processes_query_succeeded && info->processes_count == 0);
   return true;
@@ -513,9 +618,21 @@ static bool pid_namespace_test(const char *root) {
 
 static bool set_counters(const char *root, unsigned long long busy, unsigned long long total) {
   char content[64];
-  snprintf(content, sizeof(content), "%llu %llu\n", busy, total);
+  snprintf(content, sizeof(content), "%llu %llu\n", busy & TEGRA_COUNTER_MASK, total & TEGRA_COUNTER_MASK);
   return write_file(root, GPU "counters", content);
 }
+
+/* Sets the counters after some time and refreshes. The utilization shown, or -1 for none. */
+static int refresh_counters(const char *root, struct gpu_info *info, uint64_t after, unsigned long long busy,
+                            unsigned long long total) {
+  test_now += after;
+  if (!set_counters(root, busy, total))
+    return -2;
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  return DYNAMIC_UNSET(info, gpu_util_rate) ? -1 : (int)info->dynamic_info.gpu_util_rate;
+}
+
+#define M 1000000ULL
 
 /* The utilization of the GPU between two refreshes, from its cycle counters, and the load file when they cannot tell.
  * The load file says 90%, which no difference of the counters below makes. */
@@ -525,98 +642,80 @@ static bool gpu_counters_test(const char *root) {
   CHECK(write_file(root, GPU "load", "900\n"));
 
   /* The counters of a Xavier running inference, read a second apart. The first refresh has nothing to compare. */
-  const unsigned long long reads[][2] = {
-      {1023223926, 148850519}, {1066626252, 355166034}, {1109386348, 561849374},
-      {1155177338, 769049829}, {1200544424, 977138802},
-  };
-  const unsigned rates[] = {90, 21, 21, 22, 22};
-  for (unsigned i = 0; i < sizeof(reads) / sizeof(*reads); ++i) {
-    CHECK(set_counters(root, reads[i][0], reads[i][1]));
-    gpuinfo_tegra_refresh_dynamic_info(info);
-    CHECK(DYNAMIC_IS(info, gpu_util_rate, rates[i]));
-    CHECK(info->gpu_util_rate_measured);
-    test_now += SECOND;
-  }
+  CHECK(refresh_counters(root, info, 0, 1023223926, 148850519) == 90);
+  CHECK(refresh_counters(root, info, SECOND, 1066626252, 355166034) == 21);
+  CHECK(refresh_counters(root, info, SECOND, 1109386348, 561849374) == 21);
+  CHECK(refresh_counters(root, info, SECOND, 1155177338, 769049829) == 22);
+  CHECK(refresh_counters(root, info, SECOND, 1200544424, 977138802) == 22);
+  /* A refresh that comes sooner or later is measured by its own time. */
+  unsigned long long busy = 1200544424, total = 977138802;
+  CHECK(refresh_counters(root, info, SECOND / 10, busy += 5 * M, total += 20700000) == 24);
+  CHECK(refresh_counters(root, info, 3 * SECOND, busy += 62 * M, total += 621 * M) == 10);
 
-  /* Both counters start again from zero when full: 50 of 207 million cycles a second, up to the end of each and
-   * across it. */
-  unsigned long long busy = TEGRA_COUNTER_MASK - 60000000, total = TEGRA_COUNTER_MASK - 214000000;
-  CHECK(set_counters(root, busy, total));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  for (unsigned i = 0; i < 2; ++i) {
-    test_now += SECOND;
-    busy = (busy + 50000000) & TEGRA_COUNTER_MASK;
-    total = (total + 207000000) & TEGRA_COUNTER_MASK;
-    CHECK(set_counters(root, busy, total));
-    gpuinfo_tegra_refresh_dynamic_info(info);
-    CHECK(DYNAMIC_IS(info, gpu_util_rate, 24));
-  }
-  CHECK(busy < 50000000 && total < 207000000);
+  /* Both counters start again from zero when full. Busy for 50 of 207 million cycles a second, across the end of
+   * each: the total one first, then the busy one. */
+  CHECK(refresh_counters(root, info, SECOND, busy += 50 * M, total += 207 * M) == 24);
+  CHECK(refresh_counters(root, info, SECOND, busy += 50 * M, total += 207 * M) == 24);
+  CHECK(total + 207 * M > TEGRA_COUNTER_MASK);
+  CHECK(refresh_counters(root, info, SECOND, busy += 50 * M, total += 207 * M) == 24);
+  busy = TEGRA_COUNTER_MASK - 10 * M;
+  CHECK(refresh_counters(root, info, SECOND, busy, total += 207 * M) == 90); /* Not what the busy counter did */
+  CHECK(refresh_counters(root, info, SECOND, busy += 50 * M, total += 207 * M) == 24);
   /* A GPU that stays busy has both counters go on together. */
-  test_now += SECOND;
-  CHECK(set_counters(root, busy + 207000000, total + 207000000));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 100));
+  CHECK(refresh_counters(root, info, SECOND, busy += 207 * M, total += 207 * M) == 100);
 
-  /* The GPU was powered off and on, or the counters were reset: they are lower than before, by an amount the time
-   * gone by does not explain. The load file is used, and the next difference is good again. */
-  test_now += SECOND;
-  CHECK(set_counters(root, 1000000, 9000000));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 90));
-  test_now += SECOND;
-  CHECK(set_counters(root, 1000000 + 20700000, 9000000 + 207000000));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 10));
-
+  /* The counters were reset just after the last read, and counted 17 of 207 million cycles since: the difference
+   * looks like 7 busy cycles of 7, were it not for the time gone by. The load file is used, the rate of the counter
+   * is forgotten, and the next difference is taken as it is. */
+  busy &= TEGRA_COUNTER_MASK;
+  total &= TEGRA_COUNTER_MASK;
+  CHECK(refresh_counters(root, info, SECOND, busy += 7 * M, total += 7 * M) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 207 * M) == 10);
+  /* The GPU was powered off and on: the counters are lower than before by what no second makes. */
+  CHECK(refresh_counters(root, info, SECOND, busy = M, total = 9 * M) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 207 * M) == 10);
+  /* Faster or slower than the counter runs by more than a quarter */
+  CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 280 * M) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 207 * M) == 10);
+  CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 150 * M) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 207 * M) == 10);
   /* More busy cycles than cycles: not a difference of one run of the counters. */
-  test_now += SECOND;
-  CHECK(set_counters(root, 500000000, 9000000 + 414000000));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 90));
+  CHECK(refresh_counters(root, info, SECOND, busy += 300 * M, total += 207 * M) == 90);
   /* The counters did not move: no cycle to divide by. */
-  test_now += SECOND;
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 90));
+  CHECK(refresh_counters(root, info, SECOND, busy, total) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += 20700000, total += 207 * M) == 10);
+
+  /* So long that the counter may have gone round: at its rate, more than half its width. The same time is fine for
+   * a counter that runs slower. */
+  CHECK(refresh_counters(root, info, 6 * SECOND, busy += 124200000, total += 1242 * M) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += 2 * M, total += 20 * M) == 10);
+  CHECK(refresh_counters(root, info, 6 * SECOND, busy += 12 * M, total += 120 * M) == 10);
+  /* While its rate is not known, only reads that are close are compared. */
+  CHECK(refresh_counters(root, info, SECOND, busy += 300 * M, total += 20 * M) == 90);
+  CHECK(refresh_counters(root, info, TEGRA_COUNTERS_FIRST_INTERVAL_NS + 1, busy += 4 * M, total += 40 * M) == 90);
+  CHECK(refresh_counters(root, info, TEGRA_COUNTERS_FIRST_INTERVAL_NS, busy += 4 * M, total += 40 * M) == 10);
 
   /* Powered off, the file reads "0 0" and the load file 0. The read before is not compared with the one after. */
-  test_now += SECOND;
-  CHECK(set_counters(root, 0, 0));
   CHECK(write_file(root, GPU "load", "0\n"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 0));
+  CHECK(refresh_counters(root, info, SECOND, 0, 0) == 0);
   CHECK(write_file(root, GPU "load", "900\n"));
-  test_now += SECOND;
-  CHECK(set_counters(root, 500000000 + 20700000, 9000000 + 621000000));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 90));
-  test_now += SECOND;
-  CHECK(set_counters(root, 500000000 + 41400000, 9000000 + 828000000));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 10));
-
-  /* Too long ago for the total counter not to have gone round. */
-  test_now += TEGRA_COUNTERS_MAX_INTERVAL_NS + 1;
-  CHECK(set_counters(root, 500000000 + 62100000, 9000000 + 1035000000));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 90));
+  CHECK(refresh_counters(root, info, SECOND, busy += M, total += 10 * M) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += M, total += 10 * M) == 10);
   /* A device that is not monitored for a while starts over. */
-  test_now += SECOND;
   gpuinfo_tegra_set_monitored(info, false);
-  CHECK(set_counters(root, 500000000 + 82800000, 9000000 + 1242000000));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, gpu_util_rate, 90));
+  CHECK(refresh_counters(root, info, SECOND, busy += M, total += 10 * M) == 90);
+  CHECK(refresh_counters(root, info, SECOND, busy += M, total += 10 * M) == 10);
 
   /* Not two counters of 31 bits. */
   const char *const not_counters[] = {"", "12\n", "12 x\n", "-1 5\n", "1 2 3\n", "2147483648 5\n", "5 2147483648\n"};
   for (unsigned i = 0; i < sizeof(not_counters) / sizeof(*not_counters); ++i) {
     test_now += SECOND;
-    CHECK(set_counters(root, 600000000, 9000000 + 1449000000));
-    gpuinfo_tegra_refresh_dynamic_info(info);
-    test_now += SECOND;
     CHECK(write_file(root, GPU "counters", not_counters[i]));
     gpuinfo_tegra_refresh_dynamic_info(info);
     CHECK(DYNAMIC_IS(info, gpu_util_rate, 90));
+    /* Neither is the next read compared with the one before them. */
+    CHECK(refresh_counters(root, info, SECOND, busy += M, total += 10 * M) == 90);
+    CHECK(refresh_counters(root, info, SECOND, busy += M, total += 10 * M) == 10);
   }
   /* A kernel without the file */
   CHECK(remove_file(root, GPU "counters"));
@@ -632,10 +731,8 @@ static bool gpu_counters_test(const char *root) {
 
 static bool set_engine_loads(const char *root, const char *nvenc, const char *nvenc1, const char *nvdec,
                              const char *nvdec1) {
-  return write_file(root, "platform/154c0000.nvenc/load", nvenc) &&
-         write_file(root, "platform/15a80000.nvenc1/load", nvenc1) &&
-         write_file(root, "platform/15480000.nvdec/load", nvdec) &&
-         write_file(root, "platform/15140000.nvdec1/load", nvdec1);
+  return write_file(root, NVENC "load", nvenc) && write_file(root, NVENC1 "load", nvenc1) &&
+         write_file(root, NVDEC "load", nvdec) && write_file(root, NVDEC1 "load", nvdec1);
 }
 
 /* The load files of the video engines only cover a short time: a refresh reports the mean of the reads since the
@@ -643,10 +740,6 @@ static bool set_engine_loads(const char *root, const char *nvenc, const char *nv
 static bool video_engines_test(const char *root) {
   struct gpu_info *info = discover();
   CHECK(info);
-  /* The first refresh does one read. */
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, encoder_rate, 20) && DYNAMIC_IS(info, decoder_rate, 50));
-
   /* A decoder on one camera stream is idle at most reads and busy at a few, the other one is steadily at 5%. The
    * busiest one is the one with the higher mean, not the one of the highest read. */
   const char *const nvdec_reads[16] = {"0\n", "0\n", "0\n", "230\n", "0\n", "0\n", "0\n", "0\n",
@@ -655,35 +748,72 @@ static bool video_engines_test(const char *root) {
     /* The encoders: eight reads of 4 and eight of 5 per mille are 0.45%, rounded once. */
     CHECK(
         set_engine_loads(root, i % 2 ? "4\n" : "5\n", i % 2 ? "5\n" : "4\n", nvdec_reads[i], i % 2 ? "60\n" : "40\n"));
-    tegra_sample_video_engines(tegra_gpu);
+    tegra_sampler_sweep(tegra_gpu->sampler);
   }
   gpuinfo_tegra_refresh_dynamic_info(info);
   /* (234 / 16 + 50) / 2 = 32.3 per mille */
   CHECK(DYNAMIC_IS(info, decoder_rate, 3) && DYNAMIC_IS(info, decoder_busiest_engine_rate, 5));
   CHECK(DYNAMIC_IS(info, encoder_rate, 0) && DYNAMIC_IS(info, encoder_busiest_engine_rate, 0));
 
-  /* The reads of one refresh are not those of the next: one read of new values. */
-  CHECK(set_engine_loads(root, "1200\n", "1000\n", "0\n", "0\n"));
+  /* The reads of one refresh are not those of the next, and a refresh without a read has nothing to show. */
   gpuinfo_tegra_refresh_dynamic_info(info);
-  /* More than 1000 per mille counts as fully busy. */
+  CHECK(DYNAMIC_UNSET(info, encoder_rate) && DYNAMIC_UNSET(info, decoder_rate));
+  CHECK(set_engine_loads(root, "1000\n", "1000\n", "0\n", "0\n"));
+  sweep_and_refresh(info);
   CHECK(DYNAMIC_IS(info, encoder_rate, 100) && DYNAMIC_IS(info, encoder_busiest_engine_rate, 100));
   CHECK(DYNAMIC_IS(info, decoder_rate, 0) && DYNAMIC_IS(info, decoder_busiest_engine_rate, 0));
 
-  /* A decoder that cannot be read may be the busy one: the decoders have no rate, the encoders keep theirs. */
+  /* A decoder that cannot be read may be the busy one: its reads and those of the other decoder in the same turn do
+   * not count. The decoders have no rate, the encoders keep theirs. */
   CHECK(set_engine_loads(root, "100\n", "300\n", "0\n", "busy\n"));
   for (unsigned i = 0; i < 3; ++i)
-    tegra_sample_video_engines(tegra_gpu);
+    tegra_sampler_sweep(tegra_gpu->sampler);
   gpuinfo_tegra_refresh_dynamic_info(info);
   CHECK(DYNAMIC_UNSET(info, decoder_rate) && DYNAMIC_UNSET(info, decoder_busiest_engine_rate));
   CHECK(DYNAMIC_IS(info, encoder_rate, 20) && DYNAMIC_IS(info, encoder_busiest_engine_rate, 30));
-  /* Not a load */
-  CHECK(set_engine_loads(root, "100\n", "-1\n", "0\n", "1000\n"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_UNSET(info, encoder_rate) && DYNAMIC_UNSET(info, encoder_busiest_engine_rate));
+  /* The turns in which it could be read are the ones that count: one read of 0 and 1000 here, not the three of the
+   * other decoder. */
+  tegra_sampler_sweep(tegra_gpu->sampler);
+  CHECK(set_engine_loads(root, "100\n", "300\n", "0\n", "1000\n"));
+  tegra_sampler_sweep(tegra_gpu->sampler);
+  CHECK(set_engine_loads(root, "100\n", "300\n", "600\n", "-1\n"));
+  sweep_and_refresh(info);
+  CHECK(DYNAMIC_IS(info, decoder_rate, 50) && DYNAMIC_IS(info, decoder_busiest_engine_rate, 100));
+  /* More than 1000 per mille is no load, however the kernel came to print it. */
+  const char *const not_loads[] = {"1001\n", "4294967295\n", "-1\n", "\n", "", "0000000000000000000000000000001junk\n"};
+  for (unsigned i = 0; i < sizeof(not_loads) / sizeof(*not_loads); ++i) {
+    CHECK(set_engine_loads(root, "100\n", not_loads[i], "0\n", "1000\n"));
+    sweep_and_refresh(info);
+    CHECK(DYNAMIC_UNSET(info, encoder_rate) && DYNAMIC_UNSET(info, encoder_busiest_engine_rate));
+    CHECK(DYNAMIC_IS(info, decoder_rate, 50));
+  }
   /* It is back at the next refresh. */
   CHECK(set_engine_loads(root, "100\n", "300\n", "0\n", "1000\n"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
+  sweep_and_refresh(info);
   CHECK(DYNAMIC_IS(info, encoder_rate, 20) && DYNAMIC_IS(info, decoder_rate, 50));
+
+  /* A decoder that is bound without a load file to read is still one of the decoders: the other one, idle, does not
+   * speak for both. */
+  gpuinfo_tegra_shutdown();
+  CHECK(remove_file(root, NVDEC1 "load") && write_file(root, NVDEC "load", "0\n"));
+  info = discover();
+  CHECK(info);
+  CHECK(tegra_gpu->sampler->engines[TEGRA_DECODER].count == 2 && tegra_gpu->sampler->engines[TEGRA_ENCODER].count == 2);
+  sweep_and_refresh(info);
+  CHECK(DYNAMIC_UNSET(info, decoder_rate) && DYNAMIC_IS(info, encoder_rate, 20));
+  /* Its load file is read once it is there. */
+  CHECK(write_file(root, NVDEC1 "load", "500\n"));
+  sweep_and_refresh(info);
+  CHECK(DYNAMIC_IS(info, decoder_rate, 25) && DYNAMIC_IS(info, decoder_busiest_engine_rate, 50));
+
+  /* A single encoder has no busiest one to tell from the average; a system without a decoder has no decoder rate. */
+  gpuinfo_tegra_shutdown();
+  CHECK(remove_file(root, NVENC1 "driver") && remove_file(root, NVDEC "driver") && remove_file(root, NVDEC1 "driver"));
+  info = discover();
+  CHECK(info);
+  sweep_and_refresh(info);
+  CHECK(DYNAMIC_IS(info, encoder_rate, 10) && DYNAMIC_UNSET(info, encoder_busiest_engine_rate));
+  CHECK(DYNAMIC_UNSET(info, decoder_rate) && DYNAMIC_UNSET(info, decoder_busiest_engine_rate));
   return true;
 }
 
@@ -692,58 +822,98 @@ static void wait_ms(long milliseconds) {
   nanosleep(&interval, NULL);
 }
 
-/* Reads the sampler thread did since the last refresh, of the engine it read the least. */
-static unsigned sampler_reads(void) {
-  unsigned reads = UINT_MAX;
-  pthread_mutex_lock(&tegra_sampler_lock);
-  for (unsigned i = 0; i < tegra_gpu->encoders.count; ++i)
-    if (tegra_gpu->encoders.load[i].count < reads)
-      reads = tegra_gpu->encoders.load[i].count;
-  for (unsigned i = 0; i < tegra_gpu->decoders.count; ++i)
-    if (tegra_gpu->decoders.load[i].count < reads)
-      reads = tegra_gpu->decoders.load[i].count;
-  pthread_mutex_unlock(&tegra_sampler_lock);
-  return reads;
-}
-
-static bool wait_for_sampler_reads(unsigned reads) {
-  for (unsigned i = 0; i < 5000 && sampler_reads() < reads; ++i)
+/* Waits for the sampler thread to have read every engine a number of times since the last refresh. */
+static bool wait_for_sweeps(unsigned sweeps) {
+  for (unsigned i = 0; i < 5000; ++i) {
+    struct tegra_sampler *sampler = tegra_gpu->sampler;
+    pthread_mutex_lock(&sampler->lock);
+    bool done = sampler->engines[TEGRA_ENCODER].sweeps >= sweeps && sampler->engines[TEGRA_DECODER].sweeps >= sweeps;
+    pthread_mutex_unlock(&sampler->lock);
+    if (done)
+      return true;
     wait_ms(1);
-  return sampler_reads() >= reads;
+  }
+  return false;
 }
 
 /* The sampler thread itself: started by the first refresh, read from by the next ones, stopped while the device is not
- * monitored and at shutdown. */
+ * monitored and at shutdown. The loads do not change while it runs, so that it does not matter when it reads them. */
 static bool sampler_thread_test(const char *root) {
   struct gpu_info *info = discover();
   CHECK(info);
-  tegra_sampler_interval_ns = 1000000;
-  CHECK(!tegra_sampler_started);
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(tegra_sampler_started && !tegra_sampler_failed);
-  CHECK(DYNAMIC_IS(info, encoder_rate, 20) && DYNAMIC_IS(info, decoder_rate, 50));
-
-  /* The reads of the thread are what the next refresh reports, and it takes them all. */
   CHECK(set_engine_loads(root, "600\n", "200\n", "100\n", "100\n"));
+  tegra_sampler_interval_ns = 1000000;
+  CHECK(!tegra_gpu->sampler->started);
   gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(wait_for_sampler_reads(8));
+  CHECK(tegra_gpu->sampler->started && !tegra_gpu->sampler_failed);
+
+  /* The reads of the thread are what the next refresh reports. */
+  CHECK(wait_for_sweeps(8));
   gpuinfo_tegra_refresh_dynamic_info(info);
   CHECK(DYNAMIC_IS(info, encoder_rate, 40) && DYNAMIC_IS(info, encoder_busiest_engine_rate, 60));
   CHECK(DYNAMIC_IS(info, decoder_rate, 10) && DYNAMIC_IS(info, decoder_busiest_engine_rate, 10));
+  CHECK(wait_for_sweeps(2));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, encoder_rate, 40) && DYNAMIC_IS(info, decoder_rate, 10));
 
   /* Not monitored: no thread, and nothing kept of what it read. */
-  CHECK(wait_for_sampler_reads(2));
+  CHECK(wait_for_sweeps(2));
   gpuinfo_tegra_set_monitored(info, false);
-  CHECK(!tegra_sampler_started);
-  CHECK(sampler_reads() == 0);
+  CHECK(tegra_gpu->sampler && !tegra_gpu->sampler->started);
+  CHECK(tegra_gpu->sampler->engines[TEGRA_ENCODER].sweeps == 0 &&
+        tegra_gpu->sampler->engines[TEGRA_DECODER].sweeps == 0);
   wait_ms(5);
-  CHECK(sampler_reads() == 0);
+  CHECK(tegra_gpu->sampler->engines[TEGRA_ENCODER].sweeps == 0);
   /* Monitored again: the next refresh starts it. */
   gpuinfo_tegra_set_monitored(info, true);
   gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(tegra_sampler_started);
-  CHECK(wait_for_sampler_reads(2));
+  CHECK(tegra_gpu->sampler->started);
+  CHECK(wait_for_sweeps(2));
   /* The shutdown of on_xavier() stops it. */
+  return true;
+}
+
+/* A read that does not come back holds up neither a refresh nor the end: the thread is waited for a moment, then left
+ * with its sampler, which it frees when the read returns. A named pipe without a writer is a file whose opening
+ * waits. */
+static bool sampler_blocked_test(const char *root) {
+  char pipe_path[PATH_MAX];
+  CHECK(remove_file(root, NVDEC1 "load"));
+  snprintf(pipe_path, sizeof(pipe_path), "%s/" NVDEC1 "load", root);
+  CHECK(mkfifo(pipe_path, 0600) == 0);
+  struct gpu_info *info = discover();
+  CHECK(info);
+  tegra_sampler_interval_ns = 1000000;
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(tegra_gpu->sampler->started);
+  /* The encoders are read before the decoders: once they were, the thread is in the pipe. */
+  for (unsigned i = 0; i < 5000 && !tegra_gpu->sampler->engines[TEGRA_ENCODER].sweeps; ++i)
+    wait_ms(1);
+  wait_ms(20);
+  uint64_t before = tegra_monotonic_ns();
+  for (unsigned i = 0; i < 3; ++i)
+    gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(tegra_monotonic_ns() - before < SECOND / 4);
+  CHECK(DYNAMIC_UNSET(info, decoder_rate));
+
+  struct tegra_sampler *blocked = tegra_gpu->sampler;
+  before = tegra_monotonic_ns();
+  gpuinfo_tegra_set_monitored(info, false);
+  uint64_t waited = tegra_monotonic_ns() - before;
+  CHECK(waited >= TEGRA_SAMPLER_STOP_NS && waited < TEGRA_SAMPLER_STOP_NS + 2 * SECOND);
+  /* The device has another sampler, with the same engines and no thread. */
+  CHECK(tegra_gpu->sampler && tegra_gpu->sampler != blocked && !tegra_gpu->sampler->started);
+  CHECK(tegra_gpu->sampler->engines[TEGRA_DECODER].count == 2);
+
+  /* A writer lets the thread out of the pipe. It closes its files when it frees its sampler: the writer then has
+   * no reader left. */
+  int writer = open(pipe_path, O_WRONLY | O_NONBLOCK);
+  CHECK(writer >= 0);
+  struct pollfd reader_gone = {.fd = writer, .events = 0};
+  int polled = poll(&reader_gone, 1, 5000);
+  close(writer);
+  CHECK(polled == 1 && (reader_gone.revents & POLLERR));
+  wait_ms(50);
   return true;
 }
 
@@ -791,8 +961,7 @@ static bool device_unreadable_test(const char *root) {
   info = discover();
   CHECK(info);
   gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_UNSET(info, gpu_util_rate));
-  CHECK(DYNAMIC_IS(info, fan_speed, 100 * 255 / 255) || DYNAMIC_UNSET(info, fan_speed));
+  CHECK(DYNAMIC_UNSET(info, gpu_util_rate) && DYNAMIC_IS(info, gpu_clock_speed_max, UINT_MAX));
   return true;
 }
 
@@ -811,15 +980,20 @@ static bool trip_points_test(const char *root) {
   CHECK(write_file(root, THERMAL "trip_point_7_type", "critical\n"));
   CHECK(write_file(root, THERMAL "trip_point_8_type", "passive\n"));
   CHECK(write_file(root, THERMAL "trip_point_8_temp", "-5000\n"));
+  /* Not the names of a trip point: the temperature of each is the one of point 0 or 10, were it read as one. */
+  CHECK(write_file(root, THERMAL "trip_point_0_temp", "1000\n") &&
+        write_file(root, THERMAL "trip_point_10_temp", "1000\n"));
   CHECK(write_file(root, THERMAL "trip_point_10_type_old", "passive\n"));
-  CHECK(write_file(root, THERMAL "trip_point_10_temp", "1000\n"));
+  CHECK(write_file(root, THERMAL "trip_point_4294967296_type", "passive\n"));
+  CHECK(write_file(root, THERMAL "trip_point__type", "passive\n"));
+  CHECK(write_file(root, THERMAL "trip_point_+10_type", "passive\n"));
+  CHECK(write_file(root, THERMAL "trip_point_ 10_type", "passive\n"));
+  /* A number of any length is the name of a trip point, and its temperature is in the file of the same number. */
+  CHECK(write_file(root, THERMAL "trip_point_18446744073709551616_type", "critical\n"));
+  CHECK(write_file(root, THERMAL "trip_point_18446744073709551616_temp", "104000\n"));
   struct gpu_info *info = discover();
   CHECK(info);
-  const struct gpuinfo_static_info *static_info = &info->static_info;
-  CHECK(GPUINFO_STATIC_FIELD_VALID(static_info, temperature_slowdown_threshold));
-  CHECK(static_info->temperature_slowdown_threshold == 85);
-  CHECK(GPUINFO_STATIC_FIELD_VALID(static_info, temperature_shutdown_threshold));
-  CHECK(static_info->temperature_shutdown_threshold == 105);
+  CHECK(STATIC_IS(info, temperature_slowdown_threshold, 85) && STATIC_IS(info, temperature_shutdown_threshold, 104));
   return true;
 }
 
@@ -837,7 +1011,8 @@ static bool sensors_renumbered_test(const char *root) {
   CHECK(write_file(root, "hwmon/hwmon6/in1_label", "GPU\n"));
   CHECK(write_file(root, "hwmon/hwmon6/in1_input", "19000\n"));
   CHECK(write_file(root, "hwmon/hwmon6/curr1_input", "64\n"));
-  /* The zones of the CPU and of the GPU swapped their numbers. */
+  /* The zones of the CPU and of the GPU swapped their numbers: the temperature and the trip points are those of
+   * the other directory now, which has one passive trip point and no critical one. */
   CHECK(write_file(root, "thermal/thermal_zone0/type", "GPU-therm\n"));
   CHECK(write_file(root, THERMAL "type", "CPU-therm\n"));
   /* The tachometer is gone, and what took its number is not one. */
@@ -845,29 +1020,50 @@ static bool sensors_renumbered_test(const char *root) {
   gpuinfo_tegra_refresh_dynamic_info(info);
   CHECK(DYNAMIC_IS(info, power_draw, 1216));
   CHECK(DYNAMIC_IS(info, gpu_temp, 61));
+  CHECK(STATIC_IS(info, temperature_slowdown_threshold, 85) && STATIC_UNSET(info, temperature_shutdown_threshold));
   CHECK(DYNAMIC_UNSET(info, fan_rpm) && DYNAMIC_IS(info, fan_speed, 47));
 
-  /* No rail of the GPU any more: no power, rather than the one of another rail. */
+  /* No rail of the GPU and no zone any more: no power, temperature or threshold, rather than those of another
+   * rail or zone. */
   CHECK(write_file(root, "hwmon/hwmon6/in1_label", "SYS5V\n"));
+  CHECK(write_file(root, "thermal/thermal_zone0/type", "AUX-therm\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_UNSET(info, power_draw) && DYNAMIC_UNSET(info, gpu_temp));
+  CHECK(STATIC_UNSET(info, temperature_slowdown_threshold) && STATIC_UNSET(info, temperature_shutdown_threshold));
+  /* They are found when they come back, also a zone that was not there at the start. */
+  CHECK(write_file(root, "hwmon/hwmon2/name", "pwm_tach\n") && write_file(root, POWER "in2_label", "GPU\n"));
+  CHECK(write_file(root, THERMAL "type", "GPU-therm\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, power_draw, 23960) && DYNAMIC_IS(info, fan_rpm, 2164) && DYNAMIC_IS(info, gpu_temp, 57));
+  CHECK(STATIC_IS(info, temperature_slowdown_threshold, 92) && STATIC_IS(info, temperature_shutdown_threshold, 98));
+
+  /* The names NVIDIA documents for Orin: the zone of L4T R36 and the rail of AGX Orin. A rail the GPU shares with
+   * the CPU is not its power. */
+  CHECK(write_file(root, THERMAL "type", "gpu-thermal\n") && write_file(root, POWER "in2_label", "VDD_GPU_SOC\n"));
+  gpuinfo_tegra_refresh_dynamic_info(info);
+  CHECK(DYNAMIC_IS(info, power_draw, 23960) && DYNAMIC_IS(info, gpu_temp, 57));
+  CHECK(write_file(root, POWER "in2_label", "VDD_CPU_GPU_CV\n"));
   gpuinfo_tegra_refresh_dynamic_info(info);
   CHECK(DYNAMIC_UNSET(info, power_draw));
-  /* It is found when it comes back. */
-  CHECK(write_file(root, "hwmon/hwmon2/name", "pwm_tach\n") && write_file(root, POWER "in2_label", "GPU\n"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, power_draw, 23960) && DYNAMIC_IS(info, fan_rpm, 2164));
   return true;
 }
 
-/* Another chip of nvgpu is shown by its chip name; several GPUs make one device; a system without a GPU bound to the
+/* Any chip of nvgpu is shown by its chip name; several GPUs make one device; a system without a GPU bound to the
  * driver, or without the driver, has none. */
 static bool device_other_test(const char *root) {
-  CHECK(write_file(root, GPU "uevent", "DRIVER=gk20a\nOF_COMPATIBLE_0=nvidia,ga10b\n"));
+  CHECK(write_file(root, GPU "uevent", "DRIVER=gk20a\nOF_COMPATIBLE_N=1\nOF_COMPATIBLE_0=nvidia,ga10b\n"));
   struct gpu_info *info = discover();
   CHECK(info);
   CHECK(!strcmp(info->static_info.device_name, "NVIDIA Tegra (ga10b)"));
   gpuinfo_tegra_shutdown();
 
-  CHECK(write_file(root, GPU "uevent", "DRIVER=gk20a\n"));
+  /* No compatible, or one that does not fit: no part of a name is shown. */
+  CHECK(write_file(root, GPU "uevent", "DRIVER=gk20a\nOF_COMPATIBLE_N=0\n"));
+  info = discover();
+  CHECK(info);
+  CHECK(!strcmp(info->static_info.device_name, "NVIDIA Tegra"));
+  gpuinfo_tegra_shutdown();
+  CHECK(write_file(root, GPU "uevent", "OF_COMPATIBLE_0=nvidia,a-chip-name-that-does-not-fit-the-field\n"));
   info = discover();
   CHECK(info);
   CHECK(!strcmp(info->static_info.device_name, "NVIDIA Tegra"));
@@ -896,43 +1092,14 @@ static bool device_other_test(const char *root) {
   return true;
 }
 
-/* The clock of the memory, from the clock framework of Linux, else from the BPMP firmware. */
-static bool memory_clock_test(const char *root) {
-  struct gpu_info *info = discover();
-  CHECK(info);
-  /* A limit set on the clock is its maximum. */
-  CHECK(write_file(root, EMC_CLK "clk_max_rate", "1866000000\n"));
-  CHECK(write_file(root, EMC_BPMP "rate", "204000000\n"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, mem_clock_speed, 1600) && DYNAMIC_IS(info, mem_clock_speed_max, 1866));
-
-  /* A kernel without the debugfs of the clock framework */
-  CHECK(remove_file(root, EMC_CLK "clk_rate") && remove_file(root, EMC_CLK "clk_max_rate"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, mem_clock_speed, 204) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
-  /* And without the power mode driver: the highest rate of the firmware */
-  CHECK(remove_file(root, "nvpmodel_emc_cap/emc"));
-  CHECK(write_file(root, EMC_BPMP "max_rate", "2132999999\n"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_IS(info, mem_clock_speed, 204) && DYNAMIC_IS(info, mem_clock_speed_max, 2133));
-
-  /* A clock that is not set or not a number is no clock. */
-  CHECK(write_file(root, EMC_BPMP "rate", "0\n") && write_file(root, EMC_BPMP "max_rate", "-1\n"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_UNSET(info, mem_clock_speed_max));
-  CHECK(remove_file(root, EMC_BPMP "rate") && remove_file(root, EMC_BPMP "max_rate"));
-  gpuinfo_tegra_refresh_dynamic_info(info);
-  CHECK(DYNAMIC_UNSET(info, mem_clock_speed) && DYNAMIC_UNSET(info, mem_clock_speed_max));
-  return true;
-}
-
 static bool device_root(void) { return on_xavier(device_root_test); }
-static bool memory_clock(void) { return on_xavier(memory_clock_test); }
 static bool device_user(void) { return on_xavier(device_user_test); }
+static bool memory_clock(void) { return on_xavier(memory_clock_test); }
 static bool pid_namespace(void) { return on_xavier(pid_namespace_test); }
 static bool gpu_counters(void) { return on_xavier(gpu_counters_test); }
 static bool video_engines(void) { return on_xavier(video_engines_test); }
 static bool sampler_thread(void) { return on_xavier(sampler_thread_test); }
+static bool sampler_blocked(void) { return on_xavier(sampler_blocked_test); }
 static bool device_unreadable(void) { return on_xavier(device_unreadable_test); }
 static bool trip_points(void) { return on_xavier(trip_points_test); }
 static bool sensors_renumbered(void) { return on_xavier(sensors_renumbered_test); }
@@ -945,6 +1112,7 @@ int main(int argc, char **argv) {
   } tests[] = {
       {"nvmap_clients", nvmap_clients},
       {"nvmap_incomplete", nvmap_incomplete},
+      {"nvmap_stale_pid", nvmap_stale_pid},
       {"nvmap_client_line", nvmap_client_line},
       {"device_root", device_root},
       {"device_user", device_user},
@@ -953,11 +1121,14 @@ int main(int argc, char **argv) {
       {"gpu_counters", gpu_counters},
       {"video_engines", video_engines},
       {"sampler_thread", sampler_thread},
+      {"sampler_blocked", sampler_blocked},
       {"device_unreadable", device_unreadable},
       {"trip_points", trip_points},
       {"sensors_renumbered", sensors_renumbered},
       {"device_other", device_other},
   };
+  /* The processes of the client lists of the tests */
+  tegra_proc_dir = TEGRA_FIXTURE_DIR "/proc";
   for (unsigned i = 0; argc == 2 && i < sizeof(tests) / sizeof(*tests); ++i)
     if (!strcmp(argv[1], tests[i].name))
       return tests[i].run() ? EXIT_SUCCESS : EXIT_FAILURE;
